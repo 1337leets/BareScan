@@ -425,21 +425,34 @@ def _extract_ubuntu_from_text(s: str) -> Optional[str]:
 
 def _recv_select_wait(sock: socket.socket, timeout: float, bufsize: int = 8192) -> bytes:
     """
-    Daha güvenilir recv: select ile socket okunabilir olana kadar bekler (toplam `timeout` süresi boyunca),
+    Waits with select until the socket is readable (for at most `timeout` seconds in total),
     reads when the first data arrives, then collects extra bytes with a short 'drain'.
+    Works on plain and TLS sockets. The socket's original timeout is restored afterwards.
     Return: the received bytes (may be empty).
     """
     if timeout is None or timeout <= 0:
         timeout = 1.0
     end = time.time() + float(timeout)
     out = b""
+    try:
+        prev_timeout = sock.gettimeout()
+    except Exception:
+        prev_timeout = None
     # Loop: use small growing waits (minimize busy-wait, total time is the timeout)
     while time.time() < end:
         remaining = max(0.01, end - time.time())
-        rlist, _, _ = select.select([sock], [], [], remaining)
-        if not rlist:
-            # select timeout, tekrar dene
-            continue
+        # A TLS socket can hold already-decrypted bytes that select() cannot see
+        pending = 0
+        if isinstance(sock, ssl.SSLSocket):
+            try:
+                pending = sock.pending()
+            except Exception:
+                pending = 0
+        if not pending:
+            rlist, _, _ = select.select([sock], [], [], remaining)
+            if not rlist:
+                # select timed out, try again until the deadline
+                continue
         try:
             part = sock.recv(bufsize)
             if not part:
@@ -455,13 +468,14 @@ def _recv_select_wait(sock: socket.socket, timeout: float, bufsize: int = 8192) 
                         if not more:
                             break
                         out += more
-                    except BlockingIOError:
+                    except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
                         break
                     except Exception:
                         break
             finally:
                 try:
-                    sock.setblocking(1)
+                    # setblocking(1) would drop the timeout and leave the socket able to hang
+                    sock.settimeout(prev_timeout)
                 except Exception:
                     pass
             break
@@ -472,6 +486,215 @@ def _recv_select_wait(sock: socket.socket, timeout: float, bufsize: int = 8192) 
         except Exception:
             break
     return out
+
+
+# ------------------------
+# TLS and certificate helpers
+# ------------------------
+
+def _scanner_tls_context() -> ssl.SSLContext:
+    """
+    TLS context for a scanner, not for a client that trusts what it reads.
+    Certificate and hostname checks are disabled so self-signed, expired or
+    mismatched certificates (routers, lab hosts, RDP) still complete the
+    handshake. Old protocol versions and ciphers are allowed where the local
+    OpenSSL build permits it, since legacy devices are exactly what we want to see.
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1
+    except (ValueError, AttributeError):
+        pass
+    try:
+        ctx.set_ciphers("ALL:@SECLEVEL=0")
+    except ssl.SSLError:
+        pass
+    return ctx
+
+
+def _tls_server_name(host: Optional[str]) -> Optional[str]:
+    """SNI must be a hostname. For a bare IP we send no SNI at all."""
+    if not host:
+        return None
+    try:
+        socket.inet_aton(host)
+        return None
+    except OSError:
+        return host
+
+
+def _der_read(buf: bytes, pos: int) -> Tuple[int, int, int]:
+    """Read one DER TLV header. Return (tag, value_start, value_end)."""
+    tag = buf[pos]
+    length = buf[pos + 1]
+    pos += 2
+    if length & 0x80:
+        n = length & 0x7F
+        length = int.from_bytes(buf[pos:pos + n], "big")
+        pos += n
+    end = pos + length
+    if end > len(buf):
+        raise ValueError("truncated DER")
+    return tag, pos, end
+
+
+_DN_OIDS = {
+    b"\x55\x04\x03": "CN",
+    b"\x55\x04\x0a": "O",
+    b"\x55\x04\x06": "C",
+}
+
+
+def _der_name(buf: bytes, start: int, end: int) -> Dict[str, str]:
+    """Pull CN / O / C out of an X.509 Name (SEQUENCE OF SET OF AttributeTypeAndValue)."""
+    out: Dict[str, str] = {}
+    pos = start
+    while pos < end:
+        _, set_s, set_e = _der_read(buf, pos)
+        pos = set_e
+        p = set_s
+        while p < set_e:
+            _, atv_s, atv_e = _der_read(buf, p)
+            p = atv_e
+            t, oid_s, oid_e = _der_read(buf, atv_s)
+            if t != 0x06:
+                continue
+            key = _DN_OIDS.get(buf[oid_s:oid_e])
+            if not key or key in out:
+                continue
+            _, v_s, v_e = _der_read(buf, oid_e)
+            out[key] = buf[v_s:v_e].decode("latin-1", errors="replace")
+    return out
+
+
+def _der_time(buf: bytes, pos: int) -> Tuple[str, int]:
+    """Decode UTCTime / GeneralizedTime to YYYY-MM-DD. Return (date, next_pos)."""
+    tag, s, e = _der_read(buf, pos)
+    txt = buf[s:e].decode("ascii", errors="replace")
+    if tag == 0x17 and len(txt) >= 6:          # UTCTime YYMMDD...
+        yy = int(txt[:2])
+        year = 1900 + yy if yy >= 50 else 2000 + yy
+        return f"{year:04d}-{txt[2:4]}-{txt[4:6]}", e
+    if tag == 0x18 and len(txt) >= 8:          # GeneralizedTime YYYYMMDD...
+        return f"{txt[:4]}-{txt[4:6]}-{txt[6:8]}", e
+    return txt, e
+
+
+def parse_cert_der(der: bytes) -> Dict[str, Any]:
+    """
+    Minimal X.509 reader using only the stdlib. getpeercert() returns an empty
+    dict when verification is disabled, so we parse the binary form ourselves.
+    Returns subject / issuer CN, O, C, validity dates and a self-signed flag.
+    """
+    info: Dict[str, Any] = {}
+    try:
+        _, cert_s, _ = _der_read(der, 0)                 # Certificate
+        _, tbs_s, tbs_e = _der_read(der, cert_s)         # TBSCertificate
+        pos = tbs_s
+        tag, _, e = _der_read(der, pos)
+        if tag == 0xA0:                                  # [0] version (optional)
+            pos = e
+        _, _, pos = _der_read(der, pos)                  # serialNumber
+        _, _, pos = _der_read(der, pos)                  # signature algorithm
+        _, iss_s, iss_e = _der_read(der, pos)            # issuer
+        pos = iss_e
+        _, val_s, val_e = _der_read(der, pos)            # validity
+        pos = val_e
+        _, sub_s, sub_e = _der_read(der, pos)            # subject
+        issuer = _der_name(der, iss_s, iss_e)
+        subject = _der_name(der, sub_s, sub_e)
+        not_before, p = _der_time(der, val_s)
+        not_after, _ = _der_time(der, p)
+        info = {
+            "subject": subject,
+            "issuer": issuer,
+            "not_before": not_before,
+            "not_after": not_after,
+            "self_signed": der[iss_s:iss_e] == der[sub_s:sub_e],
+        }
+    except (IndexError, ValueError):
+        pass
+    return info
+
+
+def _tls_peer_summary(ss: ssl.SSLSocket) -> Tuple[str, Dict[str, Any], bytes]:
+    """
+    One-line TLS summary, structured cert info and the raw DER certificate.
+    Call it right after the handshake, since the peer may close the connection later.
+    """
+    try:
+        der = ss.getpeercert(binary_form=True) or b""
+    except Exception:
+        der = b""
+    cert = parse_cert_der(der) if der else {}
+    parts = []
+    try:
+        ver = ss.version()
+        if ver:
+            parts.append(ver)
+    except Exception:
+        pass
+    cn = cert.get("subject", {}).get("CN")
+    if cn:
+        parts.append(f"CN={cn}")
+    if cert.get("self_signed"):
+        parts.append("self-signed")
+    elif cert.get("issuer", {}).get("CN"):
+        parts.append(f"issuer={cert['issuer']['CN']}")
+    if cert.get("not_after"):
+        parts.append(f"expires {cert['not_after']}")
+    return " ".join(parts), cert, der
+
+
+# ------------------------
+# RDP negotiation
+# ------------------------
+
+# TPKT + X.224 Connection Request + RDP_NEG_REQ asking for TLS | CredSSP.
+# Classic RDP security is always implied, so this is what a normal client sends.
+RDP_X224_CR = (
+    b"\x03\x00\x00\x13"              # TPKT v3, total length 19
+    b"\x0e\xe0\x00\x00\x00\x00\x00"  # X.224 CR, dst-ref 0, src-ref 0, class 0
+    b"\x01\x00\x08\x00\x03\x00\x00\x00"  # RDP_NEG_REQ, requested = SSL | HYBRID
+)
+
+_RDP_PROTOCOLS = {0: "RDP", 1: "TLS", 2: "CredSSP", 4: "RDSTLS", 8: "CredSSP-EX"}
+_RDP_NEG_FAILURES = {
+    1: "SSL_REQUIRED_BY_SERVER",
+    2: "SSL_NOT_ALLOWED_BY_SERVER",
+    3: "SSL_CERT_NOT_ON_SERVER",
+    4: "INCONSISTENT_FLAGS",
+    5: "HYBRID_REQUIRED_BY_SERVER",
+    6: "SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER",
+}
+
+
+def parse_rdp_x224_cc(data: bytes) -> Dict[str, Any]:
+    """
+    Parse the X.224 Connection Confirm. Returns
+      {"rdp": True, "selected": "TLS"|..., "selected_code": int} on RDP_NEG_RSP,
+      {"rdp": True, "failure": "..."} on RDP_NEG_FAILURE,
+      {"rdp": True, "selected": "RDP", "legacy": True} if no negotiation data
+      (old servers that only speak classic RDP security), or {} if not RDP.
+    """
+    if len(data) < 11 or data[0] != 0x03 or data[5] & 0xF0 != 0xD0:
+        return {}
+    out: Dict[str, Any] = {"rdp": True}
+    if len(data) >= 19:
+        neg_type = data[11]
+        value = int.from_bytes(data[15:19], "little")
+        if neg_type == 0x02:
+            out["selected_code"] = value
+            out["selected"] = _RDP_PROTOCOLS.get(value, f"0x{value:x}")
+        elif neg_type == 0x03:
+            out["failure"] = _RDP_NEG_FAILURES.get(value, f"0x{value:x}")
+    else:
+        out["selected"] = "RDP"
+        out["legacy"] = True
+    return out
+
 
 def tcp_probe_banner(ip: str, port: int, timeout: float, host_header: Optional[str] = None, existing_sock: Optional[socket.socket] = None) -> Tuple[str, bytes]:
     """
@@ -555,9 +778,10 @@ def tcp_probe_banner(ip: str, port: int, timeout: float, host_header: Optional[s
                     s.settimeout(ssl_timeout)
                 except Exception:
                     pass
-                ctx = ssl.create_default_context()
-                ss = ctx.wrap_socket(s, server_hostname=host_header or ip)
+                ctx = _scanner_tls_context()
+                ss = ctx.wrap_socket(s, server_hostname=_tls_server_name(host_header))
                 ss.settimeout(min(max(timeout, 0.5), 10.0))
+                tls_line, _, tls_der = _tls_peer_summary(ss)
                 head = f"HEAD / HTTP/1.0\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n".encode()
                 data = _send_and_wait(ss, head, max(0.5, timeout))
                 raw = data or raw
@@ -567,6 +791,10 @@ def tcp_probe_banner(ip: str, port: int, timeout: float, host_header: Optional[s
                     data = _send_and_wait(ss, getr, max(0.5, timeout))
                     raw = data or raw
                     preview = mk_preview(data) if data else preview
+                if not data and tls_line:
+                    # The handshake itself is the server's answer, so the port is not silent
+                    preview = f"TLS {tls_line}"
+                    raw = tls_der or raw
                 try:
                     ss.close()
                 except Exception:
@@ -626,9 +854,10 @@ def tcp_probe_banner(ip: str, port: int, timeout: float, host_header: Optional[s
         # POP3S (995) and IMAPS (993) — TLS wrap then gentle probes
         elif port in (993, 995):
             try:
-                ctx = ssl.create_default_context()
-                ss = ctx.wrap_socket(s, server_hostname=host_header or ip)
+                ctx = _scanner_tls_context()
+                ss = ctx.wrap_socket(s, server_hostname=_tls_server_name(host_header))
                 ss.settimeout(min(max(timeout, 0.1), 10.0))
+                tls_line, _, tls_der = _tls_peer_summary(ss)
                 # IMAPS (993): CAPABILITY if needed
                 if port == 993:
                     data = _recv_select_wait(ss, min(timeout, 0.5), bufsize=4096)
@@ -651,18 +880,17 @@ def tcp_probe_banner(ip: str, port: int, timeout: float, host_header: Optional[s
                         data = _recv_select_wait(ss, timeout, bufsize=4096)
                     raw = data or raw
                     preview = mk_preview(data) if data else preview
+                if not raw and tls_line:
+                    preview = f"TLS {tls_line}"
+                    raw = tls_der or raw
                 try:
                     ss.close()
                 except Exception:
                     pass
             except Exception:
-                # TLS handshake failed or wrap not supported; fall back to previous raw handling
-                try:
-                    data = _recv_select_wait(s, timeout, bufsize=4096)
-                    raw = data or raw
-                    preview = mk_preview(data) if data else preview
-                except Exception:
-                    pass
+                # TLS handshake failed. wrap_socket() has already detached the plain
+                # socket at this point, so there is nothing left to read from it.
+                pass
 
         # IMAP (143) — gentle capability probe
         elif port == 143:
@@ -700,40 +928,40 @@ def tcp_probe_banner(ip: str, port: int, timeout: float, host_header: Optional[s
         # Extra gentle probes for more services (add BEFORE the final generic else)
         # ------------------------
 
-        # RDP (3389) - try TLS/SSL wrap and read certificate subject (non-intrusive)
+        # RDP (3389). RDP does not start with TLS. The client first sends an X.224
+        # Connection Request with an RDP_NEG_REQ, the server answers with a Connection
+        # Confirm naming the security protocol it picked, and only then (for TLS or
+        # CredSSP) does the TLS handshake start on the same connection. We stop right
+        # after the handshake, so no credentials or CredSSP messages are ever sent.
         elif port == 3389:
             try:
-                ctx = ssl.create_default_context()
-                ss = ctx.wrap_socket(s, server_hostname=host_hdr, do_handshake_on_connect=True)
-                ss.settimeout(min(max(timeout, 0.1), 10.0))
-                try:
-                    # If handshake succeeded, try to read peer cert
-                    cert = ss.getpeercert()
-                    if cert:
-                        # build a short preview from subject/issuer
-                        subj = cert.get('subject', ())
-                        cn = ""
-                        for t in subj:
-                            for kv in t:
-                                if kv[0].lower() == 'commonname':
-                                    cn = kv[1]
-                        preview = f"RDP TLS cert: {cn}" if cn else "RDP TLS cert"
-                        raw = raw or b""  # keep whatever we have
-                except Exception:
-                    # If no cert or handshake read fails, ignore silently
-                    pass
-                try:
-                    ss.close()
-                except Exception:
-                    pass
-            except Exception:
-                # fallback: try a short recv if server speaks first (already attempted above)
-                try:
-                    data = s.recv(4096)
-                    raw = data or raw
+                data = _send_and_wait(s, RDP_X224_CR, max(0.5, timeout))
+                raw = data or raw
+                neg = parse_rdp_x224_cc(data) if data else {}
+                if not neg:
                     preview = mk_preview(data) if data else preview
-                except Exception:
-                    pass
+                elif neg.get("failure"):
+                    preview = f"RDP negotiation failure: {neg['failure']}"
+                elif neg.get("legacy"):
+                    preview = "RDP (classic RDP security only, no TLS negotiation)"
+                elif neg.get("selected_code", 0) == 0:
+                    preview = "RDP security=RDP (server declined TLS)"
+                else:
+                    preview = f"RDP security={neg['selected']}"
+                    try:
+                        s.settimeout(min(timeout + 1.5, 5.0))
+                        ss = _scanner_tls_context().wrap_socket(s, server_hostname=None)
+                        tls_line, _, tls_der = _tls_peer_summary(ss)
+                        if tls_line:
+                            preview += f" TLS {tls_line}"
+                        try:
+                            ss.close()
+                        except Exception:
+                            pass
+                    except Exception:
+                        preview += " (TLS handshake failed)"
+            except Exception:
+                pass
 
         # Redis (6379) - safe & common: send INFO\r\n to get textual server info
         elif port == 6379:
