@@ -67,8 +67,13 @@ class FakeServer:
         if pair:
             self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             self._ctx.load_cert_chain(*pair)
-        self._closed = False
-        threading.Thread(target=self._loop, daemon=True).start()
+        self._closed = threading.Event()
+        # Only the accept thread touches the listener. Closing it from another
+        # thread races with accept(): the freed fd number can be handed to the
+        # next test's listener and this server would answer that test's clients.
+        self._ls.settimeout(0.05)
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
 
     def wrap_tls(self, sock: socket.socket) -> ssl.SSLSocket:
         if self._ctx is None:
@@ -76,21 +81,27 @@ class FakeServer:
         return self._ctx.wrap_socket(sock, server_side=True)
 
     def stop_listening(self) -> None:
-        self._closed = True
-        try:
-            self._ls.close()
-        except OSError:
-            pass
+        self._closed.set()
+        if threading.current_thread() is not self._thread:
+            self._thread.join(timeout=2)
 
     def _loop(self) -> None:
-        while not self._closed:
-            try:
-                c, _ = self._ls.accept()
-            except OSError:
-                return
-            with self._lock:
-                self.connections += 1
-            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+        try:
+            while not self._closed.is_set():
+                try:
+                    c, _ = self._ls.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                if self._closed.is_set():
+                    c.close()
+                    return
+                with self._lock:
+                    self.connections += 1
+                threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+        finally:
+            self._ls.close()
 
     def _serve(self, c: socket.socket) -> None:
         try:
