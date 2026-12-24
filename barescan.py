@@ -32,6 +32,8 @@ import re
 import select
 import socket
 import ssl
+import struct
+import threading
 import time
 import warnings
 from dataclasses import dataclass
@@ -494,11 +496,74 @@ def _recv_select_wait(sock: socket.socket, timeout: float, bufsize: int = 8192) 
     return out[:MAX_BANNER_BYTES]
 
 
+def _recv_frame(sock: socket.socket, timeout: float,
+                total_len: Callable[[bytes], Optional[int]]) -> bytes:
+    """
+    Read a length-framed reply (SMB, TDS, TNS, RPC, DNS over TCP all announce
+    their size in a header). Keeps reading until total_len(buf) bytes are in,
+    the peer closes, or the timeout passes. total_len returns None while the
+    header is still incomplete. A slow link that splits the reply into several
+    segments therefore still yields the whole frame.
+    """
+    end = time.time() + max(float(timeout or 0), 0.01)
+    buf = b""
+    while len(buf) < MAX_BANNER_BYTES:
+        try:
+            need = total_len(buf)
+        except (IndexError, ValueError, struct.error):
+            need = None
+        if need is not None and len(buf) >= need:
+            break
+        remaining = end - time.time()
+        if remaining <= 0:
+            break
+        pending = 0
+        if isinstance(sock, ssl.SSLSocket):
+            try:
+                pending = sock.pending()
+            except Exception:
+                pending = 0
+        if not pending:
+            try:
+                rlist, _, _ = select.select([sock], [], [], remaining)
+            except (OSError, ValueError):
+                break
+            if not rlist:
+                break
+        try:
+            part = sock.recv(8192)
+        except (socket.timeout, BlockingIOError, ssl.SSLWantReadError):
+            continue
+        except OSError:
+            break
+        if not part:
+            break
+        buf += part
+    return buf[:MAX_BANNER_BYTES]
+
+
 # ------------------------
 # TLS and certificate helpers
 # ------------------------
 
+_TLS_CTX: Optional[ssl.SSLContext] = None
+_TLS_CTX_LOCK = threading.Lock()
+
+
 def _scanner_tls_context() -> ssl.SSLContext:
+    """
+    Shared scanner TLS context, built once. Building it per probe raced on the
+    process-global warnings filters under many threads, and an SSLContext is
+    safe to share between threads.
+    """
+    global _TLS_CTX
+    with _TLS_CTX_LOCK:
+        if _TLS_CTX is None:
+            _TLS_CTX = _build_scanner_tls_context()
+        return _TLS_CTX
+
+
+def _build_scanner_tls_context() -> ssl.SSLContext:
     """
     TLS context for a scanner, not for a client that trusts what it reads.
     Certificate and hostname checks are disabled so self-signed, expired or
@@ -728,6 +793,7 @@ class ProbeResult:
     raw: bytes = b""
     tls: Optional[Dict[str, Any]] = None
     connections: int = 0
+    fp: Optional[Dict[str, str]] = None
 
 
 @dataclass(frozen=True)
@@ -1021,6 +1087,16 @@ def _tls_session(sock: socket.socket, ctx: ProbeCtx, inner: Probe, res: ProbeRes
 
 def run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                dial: Callable[[], socket.socket], deep: bool = False) -> ProbeResult:
+    """Identify the service on an open TCP port (see _run_probes)."""
+    res = _run_probes(port, ctx, first_sock, dial, deep)
+    if not res.service:
+        # probe names the probe that identified the service, so nothing here
+        res.probe = ""
+    return res
+
+
+def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
+                dial: Callable[[], socket.socket], deep: bool = False) -> ProbeResult:
     """
     Identify the service on an open TCP port.
 
@@ -1741,6 +1817,7 @@ def format_line(rec: Dict[str, Any], show_preview: bool = False, preview_text: s
 def sanitize_for_json(rec: Dict[str, Any], dns_query_for: Optional[str] = None, include_banner: bool = False, include_b64: bool = False, preview_max: int = 200) -> Dict[str, Any]:
     r = dict(rec)
     raw = r.pop("_raw_banner", None)
+    r.pop("_probe_fp", None)
     banner = r.get("banner", "")
     banner_preview = r.get("_console_preview", "")
     banner_b64 = None
@@ -1835,6 +1912,8 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
                         r["service"] = _merge_service_name(r["service"], res.service)
                         if res.tls is not None:
                             r["tls"] = res.tls
+                        if res.fp:
+                            r["_probe_fp"] = res.fp
                         if res.raw:
                             r["_raw_banner"] = res.raw
                             r["responsive"] = True   # we got real bytes, so there is an application layer
@@ -2065,8 +2144,10 @@ def main() -> None:
 
                     # fingerprinting when requested
                     if args.fingerprint:
-                        info = fingerprint_banner(rec.get("port"), banner_text, rec.get("_raw_banner"),
-                                                  service_hint=rec.get("service", ""))
+                        # a handler that decoded a binary reply already knows the answer
+                        info = rec.pop("_probe_fp", None) or fingerprint_banner(
+                            rec.get("port"), banner_text, rec.get("_raw_banner"),
+                            service_hint=rec.get("service", ""))
                         if info:
                             rec["fp_service"] = info.get("fp_service","")
                             rec["fp_product"] = info.get("fp_product","")
