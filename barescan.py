@@ -816,15 +816,75 @@ def _sip_options_payload(ctx: ProbeCtx) -> bytes:
 
 
 def _handle_mysql(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
-    raise NotImplementedError
+    """MySQL speaks first, but a busy server can be slow: one longer read, then one more."""
+    raw = _recv_select_wait(sock, min(max(ctx.timeout, 0.5), 2.0))
+    if not raw:
+        raw = _recv_select_wait(sock, ctx.timeout)
+    return ProbeResult(service=match_banner(raw) if raw else "", text=_preview(raw), raw=raw)
 
 
-def _handle_rdp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
-    raise NotImplementedError
+# PostgreSQL SSLRequest: length 8, code 80877103
+_PG_SSLREQUEST = b"\x00\x00\x00\x08\x04\xd2\x16\x2f"
 
 
 def _handle_postgres(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
-    raise NotImplementedError
+    """Send an SSLRequest. The server answers one byte, S (TLS available) or N."""
+    try:
+        sock.sendall(_PG_SSLREQUEST)
+    except OSError:
+        return ProbeResult()
+    raw = _recv_select_wait(sock, max(0.5, ctx.timeout), bufsize=8)
+    if _match_postgres(raw):
+        return ProbeResult(service="Postgres", text=f"Postgres SSLResponse: {raw.decode()}", raw=raw)
+    return ProbeResult(text=_preview(raw), raw=raw)
+
+
+def _handle_rdp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    """
+    RDP does not start with TLS. The client first sends an X.224 Connection
+    Request with an RDP_NEG_REQ, the server answers with a Connection Confirm
+    naming the security protocol it picked, and only then (for TLS or CredSSP)
+    does the TLS handshake start on the same connection. We stop right after
+    the handshake, so no credentials or CredSSP messages are ever sent.
+    """
+    try:
+        sock.sendall(RDP_X224_CR)
+    except OSError:
+        return ProbeResult()
+    raw = _recv_select_wait(sock, max(0.5, ctx.timeout))
+    neg = parse_rdp_x224_cc(raw) if raw else {}
+    if not neg:
+        return ProbeResult(text=_preview(raw), raw=raw)
+    res = ProbeResult(service="RDP", raw=raw)
+    if neg.get("failure"):
+        res.text = f"RDP negotiation failure: {neg['failure']}"
+    elif neg.get("legacy"):
+        res.text = "RDP (classic RDP security only, no TLS negotiation)"
+    elif neg.get("selected_code", 0) == 0:
+        res.text = "RDP security=RDP (server declined TLS)"
+    else:
+        res.text = f"RDP security={neg['selected']}"
+        try:
+            sock.settimeout(min(ctx.timeout + 1.5, 5.0))
+            ss = _scanner_tls_context().wrap_socket(sock, server_hostname=None)
+        except (OSError, ValueError):
+            res.text += " (TLS handshake failed)"
+            return res
+        try:
+            line, cert, _ = _tls_peer_summary(ss)
+            res.tls = dict(cert)
+            try:
+                res.tls["version"] = ss.version()
+            except Exception:
+                pass
+            if line:
+                res.text += f" TLS {line}"
+        finally:
+            try:
+                ss.close()
+            except OSError:
+                pass
+    return res
 
 
 PROBES: List[Probe] = [
@@ -1044,385 +1104,45 @@ def run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                 pass
 
 
-def tcp_probe_banner(ip: str, port: int, timeout: float, host_header: Optional[str] = None, existing_sock: Optional[socket.socket] = None) -> Tuple[str, bytes]:
+def tcp_probe(ip: str, port: int, timeout: float, host_header: Optional[str] = None,
+              existing_sock: Optional[socket.socket] = None, deep: bool = False) -> ProbeResult:
     """
-    Daha güvenilir banner probe:
-      - if existing_sock is given, no new connection is opened and that one is used
-      - connect, immediate select-based recv (short)
-      - port-specific gentle probe (HEAD, EHLO, newline, etc.)
-      - HEAD, then wait, with a GET fallback if empty (for HTTP)
-      - total waiting is limited by `timeout`
+    Run the probe pipeline against ip:port. If existing_sock is given it is used
+    as the first connection and stays open (the caller owns it). Otherwise a
+    connection is opened here and closed afterwards.
     """
-    raw = b""
-    preview = ""
-    _owns_sock = existing_sock is None  # we only close a socket we opened ourselves
+    ctx = ProbeCtx(host_header=host_header or ip, timeout=timeout)
+    sock_timeout = min(max(timeout, 0.1), 10.0)
+
+    def dial() -> socket.socket:
+        return socket.create_connection((ip, port), sock_timeout)
+
+    owns = existing_sock is None
     try:
-        if existing_sock is not None:
-            s = existing_sock
-            try:
-                s.settimeout(min(max(timeout, 0.1), 10.0))
-            except Exception:
-                pass
-        else:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(min( max(timeout, 0.1 ), 10.0 ))
-            try:
-                s.connect((ip, port))
-            except Exception:
-                try:
-                    s.close()
-                except Exception:
-                    pass
-                return ("", b"")
-
-        def mk_preview(b: bytes) -> str:
-            try:
-                return b.decode("latin-1", errors="ignore").strip()
-            except Exception:
-                return ""
-
-        host_hdr = host_header or ip
-
-        # 1) immediate small select/recv (banner-on-connect services)
+        first = existing_sock if existing_sock is not None else dial()
+    except OSError:
+        return ProbeResult()
+    try:
         try:
-            data = _recv_select_wait(s, min(timeout, 0.25), bufsize=4096)
-            if data:
-                raw = data
-                return (mk_preview(data), raw)
-        except Exception:
+            first.settimeout(sock_timeout)
+        except OSError:
             pass
-
-        # 2) port-specific gentle probes with waits and fallback
-        # helper to do probe+wait: send bytes (if provided) then wait up to part_timeout
-        def _send_and_wait(sock_obj, payload: Optional[bytes], wait_total: float) -> bytes:
-            if payload:
-                try:
-                    sock_obj.sendall(payload)
-                except Exception:
-                    pass
-            # wait up to wait_total seconds (smaller chunks)
-            return _recv_select_wait(sock_obj, wait_total, bufsize=8192)
-
-        # HTTP ports: try HEAD then GET fallback if no response
-        if port in (80, 8000, 8080, 8888):
-            head = f"HEAD / HTTP/1.0\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n".encode()
-            data = _send_and_wait(s, head, max(0.5, timeout))
-            raw = data or raw
-            preview = mk_preview(data) if data else ""
-            if not data:
-                # fallback to GET which some servers handle while HEAD ignored
-                getr = f"GET / HTTP/1.0\r\nHost: {host_hdr}\r\nUser-Agent: barescan/1.0\r\nConnection: close\r\n\r\n".encode()
-                data = _send_and_wait(s, getr, max(0.5, timeout))
-                raw = data or raw
-                preview = mk_preview(data) if data else preview
-
-        # HTTPS: wrap then do same HEAD->GET fallback
-        elif port in (443, 8443):
-            try:
-                # SSL handshake may need more time than the default.
-                # Add a fixed buffer rather than multiplying — keeps scan predictable.
-                ssl_timeout = min(timeout + 1.5, 5.0)
-                try:
-                    s.settimeout(ssl_timeout)
-                except Exception:
-                    pass
-                ctx = _scanner_tls_context()
-                ss = ctx.wrap_socket(s, server_hostname=_tls_server_name(host_header))
-                ss.settimeout(min(max(timeout, 0.5), 10.0))
-                tls_line, _, tls_der = _tls_peer_summary(ss)
-                head = f"HEAD / HTTP/1.0\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n".encode()
-                data = _send_and_wait(ss, head, max(0.5, timeout))
-                raw = data or raw
-                preview = mk_preview(data) if data else ""
-                if not data:
-                    getr = f"GET / HTTP/1.0\r\nHost: {host_hdr}\r\nUser-Agent: barescan/1.0\r\nConnection: close\r\n\r\n".encode()
-                    data = _send_and_wait(ss, getr, max(0.5, timeout))
-                    raw = data or raw
-                    preview = mk_preview(data) if data else preview
-                if not data and tls_line:
-                    # The handshake itself is the server's answer, so the port is not silent
-                    preview = f"TLS {tls_line}"
-                    raw = tls_der or raw
-                try:
-                    ss.close()
-                except Exception:
-                    pass
-            except Exception:
-                # SSL handshake/wrap error, carry on silently
-                pass
-
-        # SMTP
-        elif port in (25, 587):
-            data = _send_and_wait(s, b"EHLO scanner.example\r\n", max(0.5, timeout))
-            raw = data or raw
-            preview = mk_preview(data) if data else preview
-
-        # Telnet (23): server opens with IAC option negotiation (binary, 0xFF-prefixed).
-        # We do NOT negotiate back; we just read the first burst. Some Telnet daemons
-        # (incl. Windows) send a text login banner right after the IAC block, so do one
-        # extra short read to capture it. Raw bytes are preserved for fingerprint parsing.
-        elif port == 23:
-            data = _recv_select_wait(s, max(0.5, timeout), bufsize=4096)
-            if data:
-                # brief second read: banner text sometimes follows the IAC negotiation
-                try:
-                    more = _recv_select_wait(s, min(timeout, 0.4), bufsize=4096)
-                    if more:
-                        data += more
-                except Exception:
-                    pass
-            raw = data or raw
-            preview = mk_preview(data) if data else preview
-
-        # FTP typically sends banner immediately but try newline+wait
-        elif port == 21:
-            data = _send_and_wait(s, b"\r\n", max(0.5, timeout))
-            raw = data or raw
-            preview = mk_preview(data) if data else preview
-
-        # SSH: banner on connect; we already tried immediate; try small wait
-        elif port == 22:
-            data = _recv_select_wait(s, max(0.5, timeout))
-            raw = data or raw
-            preview = mk_preview(data) if data else preview
-
-        # POP3 plain (110) — gentle QUIT
-        elif port == 110:
-            try:
-                try:
-                    s.sendall(b"QUIT\r\n")
-                except Exception:
-                    pass
-                data = _recv_select_wait(s, timeout, bufsize=4096)
-                raw = data or raw
-                preview = mk_preview(data) if data else preview
-            except Exception:
-                pass
-
-        # POP3S (995) and IMAPS (993) — TLS wrap then gentle probes
-        elif port in (993, 995):
-            try:
-                ctx = _scanner_tls_context()
-                ss = ctx.wrap_socket(s, server_hostname=_tls_server_name(host_header))
-                ss.settimeout(min(max(timeout, 0.1), 10.0))
-                tls_line, _, tls_der = _tls_peer_summary(ss)
-                # IMAPS (993): CAPABILITY if needed
-                if port == 993:
-                    data = _recv_select_wait(ss, min(timeout, 0.5), bufsize=4096)
-                    if not data:
-                        try:
-                            ss.sendall(b"A001 CAPABILITY\r\n")
-                        except Exception:
-                            pass
-                        data = _recv_select_wait(ss, timeout, bufsize=4096)
-                    raw = data or raw
-                    preview = mk_preview(data) if data else preview
-                # POP3S (995): QUIT (harmless)
-                else:
-                    data = _recv_select_wait(ss, min(timeout, 0.5), bufsize=4096)
-                    if not data:
-                        try:
-                            ss.sendall(b"QUIT\r\n")
-                        except Exception:
-                            pass
-                        data = _recv_select_wait(ss, timeout, bufsize=4096)
-                    raw = data or raw
-                    preview = mk_preview(data) if data else preview
-                if not raw and tls_line:
-                    preview = f"TLS {tls_line}"
-                    raw = tls_der or raw
-                try:
-                    ss.close()
-                except Exception:
-                    pass
-            except Exception:
-                # TLS handshake failed. wrap_socket() has already detached the plain
-                # socket at this point, so there is nothing left to read from it.
-                pass
-
-        # IMAP (143) — gentle capability probe
-        elif port == 143:
-            try:
-                # many IMAP servers send banner immediately; try a NOOP/CAPABILITY if not
-                data = _recv_select_wait(s, min(timeout, 0.5), bufsize=4096)
-                if not data:
-                    try:
-                        s.sendall(b"A001 CAPABILITY\r\n")
-                    except Exception:
-                        pass
-                    data = _recv_select_wait(s, timeout, bufsize=4096)
-                raw = data or raw
-                preview = mk_preview(data) if data else preview
-            except Exception:
-                pass
-
-        # MYSQL
-        elif port == 3306:
-            try:
-                # first attempt: slightly longer immediate read and larger buffer
-                data = _recv_select_wait(s, min(max(timeout, 0.5), 2.0), bufsize=8192)
-                if data:
-                    raw = data
-                    preview = mk_preview(data)
-                else:
-                    # fallback: second read with normal timeout
-                    data = _recv_select_wait(s, timeout, bufsize=8192)
-                    raw = data or raw
-                    preview = mk_preview(data) if data else preview
-            except Exception:
-                pass
-
-        # ------------------------
-        # Extra gentle probes for more services (add BEFORE the final generic else)
-        # ------------------------
-
-        # RDP (3389). RDP does not start with TLS. The client first sends an X.224
-        # Connection Request with an RDP_NEG_REQ, the server answers with a Connection
-        # Confirm naming the security protocol it picked, and only then (for TLS or
-        # CredSSP) does the TLS handshake start on the same connection. We stop right
-        # after the handshake, so no credentials or CredSSP messages are ever sent.
-        elif port == 3389:
-            try:
-                data = _send_and_wait(s, RDP_X224_CR, max(0.5, timeout))
-                raw = data or raw
-                neg = parse_rdp_x224_cc(data) if data else {}
-                if not neg:
-                    preview = mk_preview(data) if data else preview
-                elif neg.get("failure"):
-                    preview = f"RDP negotiation failure: {neg['failure']}"
-                elif neg.get("legacy"):
-                    preview = "RDP (classic RDP security only, no TLS negotiation)"
-                elif neg.get("selected_code", 0) == 0:
-                    preview = "RDP security=RDP (server declined TLS)"
-                else:
-                    preview = f"RDP security={neg['selected']}"
-                    try:
-                        s.settimeout(min(timeout + 1.5, 5.0))
-                        ss = _scanner_tls_context().wrap_socket(s, server_hostname=None)
-                        tls_line, _, tls_der = _tls_peer_summary(ss)
-                        if tls_line:
-                            preview += f" TLS {tls_line}"
-                        try:
-                            ss.close()
-                        except Exception:
-                            pass
-                    except Exception:
-                        preview += " (TLS handshake failed)"
-            except Exception:
-                pass
-
-        # Redis (6379) - safe & common: send INFO\r\n to get textual server info
-        elif port == 6379:
-            try:
-                s.sendall(b"INFO\r\n")
-            except Exception:
-                pass
-            try:
-                data = s.recv(4096)
-                raw = data or raw
-                preview = mk_preview(data) if data else ""
-            except Exception:
-                pass
-
-        # VNC (5900) - request protocol version; server usually replies with 'RFB 003.xxx'
-        elif port == 5900:
-            try:
-                # server often speaks first; if not, send a client version line (harmless)
-                try:
-                    data = s.recv(64)
-                    if data:
-                        raw = data or raw
-                        preview = mk_preview(data) if data else preview
-                    else:
-                        s.sendall(b"RFB 003.003\n")
-                        data = s.recv(64)
-                        raw = data or raw
-                        preview = mk_preview(data) if data else ""
-                except Exception:
-                    # try sending client version anyway
-                    try:
-                        s.sendall(b"RFB 003.003\n")
-                        data = s.recv(64)
-                        raw = data or raw
-                        preview = mk_preview(data) if data else ""
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-
-        # PostgreSQL (5432) - send SSLRequest (8 bytes), server replies 'S' or 'N' (safe, lightweight)
-        elif port == 5432:
-            try:
-                # SSLRequest: length(4) = 8, code(4) = 80877103 (0x04D2162F)
-                sslreq = b'\x00\x00\x00\x08\x04\xd2\x16\x2f'
-                try:
-                    s.sendall(sslreq)
-                except Exception:
-                    pass
-                data = s.recv(8)
-                raw = data or raw
-                if data:
-                    try:
-                        # 'S' => supports TLS, 'N' => does not
-                        if data[:1] in (b'S', b'N'):
-                            preview = f"Postgres SSLResponse: {data[:1].decode(errors='ignore')}"
-                        else:
-                            preview = mk_preview(data)
-                    except Exception:
-                        preview = mk_preview(data)
-            except Exception:
-                pass
-
-        # SIP (TCP 5060) - send lightweight OPTIONS (application-level); optional but useful
-        elif port == 5060:
-            try:
-                callid = f"barescan-{int(time.time()*1000)}"
-                opts = (
-                    f"OPTIONS sip:{host_hdr} SIP/2.0\r\n"
-                    f"Via: SIP/2.0/TCP {host_hdr};branch=z9hG4bK{callid}\r\n"
-                    f"From: <sip:barescan@{host_hdr}>;tag=mt{callid}\r\n"
-                    f"To: <sip:{host_hdr}>\r\n"
-                    f"Call-ID: {callid}\r\n"
-                    f"CSeq: 1 OPTIONS\r\n"
-                    f"Contact: <sip:barescan@{host_hdr}>\r\n"
-                    f"Max-Forwards: 70\r\n"
-                    f"Content-Length: 0\r\n\r\n"
-                ).encode()
-                try:
-                    s.sendall(opts)
-                except Exception:
-                    pass
-                data = s.recv(4096)
-                raw = data or raw
-                preview = mk_preview(data) if data else preview
-            except Exception:
-                pass
-
-        # LDAP (389) - **optional**; LDAP uses BER binary frames — non-textual.
-        # This is more intrusive; include only if you opt-in. Below we just try a short recv first.
-        elif port == 389:
-            try:
-                data = s.recv(4096)
-                raw = data or raw
-                preview = mk_preview(data) if data else preview
-            except Exception:
-                pass
-
-        else:
-            # generic gentle newline probe and wait
-            data = _send_and_wait(s, b"\r\n", max(0.3, timeout))
-            raw = data or raw
-            preview = mk_preview(data) if data else preview
-
-        if _owns_sock:
-            try:
-                s.close()
-            except Exception:
-                pass
-
+        return run_probes(port, ctx, first, dial, deep=deep)
     except Exception:
-        return ("", b"")
-    return (preview[:4000], raw)
+        return ProbeResult()
+    finally:
+        if owns:
+            try:
+                first.close()
+            except OSError:
+                pass
+
+
+def tcp_probe_banner(ip: str, port: int, timeout: float, host_header: Optional[str] = None,
+                     existing_sock: Optional[socket.socket] = None, deep: bool = False) -> Tuple[str, bytes]:
+    """Text preview and raw bytes from tcp_probe, for callers that need only those."""
+    r = tcp_probe(ip, port, timeout, host_header, existing_sock, deep)
+    return (r.text[:4000], r.raw)
 
 # ------------------------
 # Fingerprinting helpers & improved logic

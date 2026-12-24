@@ -136,8 +136,8 @@ def banner(data: bytes):
     return h
 
 
-def reply_after(expect_prefix: bytes, data: bytes):
-    """Wait for the client, reply only if its bytes start with expect_prefix."""
+def reply_after(expect_prefix, data: bytes):
+    """Wait for the client, reply only if its bytes start with expect_prefix (bytes or tuple)."""
     def h(sock, srv):
         got = sock.recv(4096)
         if got.startswith(expect_prefix):
