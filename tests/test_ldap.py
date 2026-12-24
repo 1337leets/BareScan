@@ -70,7 +70,9 @@ class Ldap(unittest.TestCase):
     def test_ldap_truncations(self):
         full = ldap_rootdse_reply(AD)
         for n in range(len(full)):
-            barescan._parse_ldap_rootdse(full[:n])
+            r = barescan._parse_ldap_rootdse(full[:n])
+            if r.fp:
+                self.assertIn(r.fp["fp_product"], ("LDAP", "Active Directory"), n)
         self.assertEqual(barescan._parse_ldap_rootdse(full).fp["fp_product"], "Active Directory")
 
     def test_ldap_deep_odd_port(self):

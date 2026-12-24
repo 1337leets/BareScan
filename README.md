@@ -125,7 +125,7 @@ Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for S
 - Banner collection uses latin-1 decoding to preserve byte values 1:1 (UTF-8 with `errors=ignore` silently corrupts binary handshakes).
 - TCP state is derived from the `connect()` errno, not from a single open/closed flag.
 - Telnet servers start with IAC option negotiation. BareScan reads that first burst without answering it, removes the IAC commands to find any text banner, and otherwise guesses the server from the set of options it offered. For example the Windows telnet service asks for AUTHENTICATION and NEW-ENVIRON, which Unix telnetd usually does not.
-- SMB: one SMB2 NEGOTIATE offering dialects 2.0.2 to 3.1.1. On 139 a NetBIOS session request comes first. No session setup follows, so nothing is authenticated.
+- SMB: one SMB2 NEGOTIATE offering dialects 2.0.2 to 3.1.1. On 139 a NetBIOS session request comes first. Servers that only speak SMB1 tend to drop that request or answer it with an error, so in that case one SMB1 NEGOTIATE follows on a second connection. No session setup follows either of them, so nothing is authenticated.
 - MSSQL: one TDS PRELOGIN packet. The reply carries the server version and encryption setting before any login.
 - LDAP: an anonymous search of the root DSE followed by an unbind. No bind request is sent. On 636 the same search runs inside TLS.
 - Oracle: a TNS CONNECT that asks only for the listener version. Newer listeners refuse it but still include an encoded version number, which BareScan decodes.

@@ -48,7 +48,9 @@ class Nfs(unittest.TestCase):
     def test_nfs_truncations(self):
         full = rpc_reply(0x42530001, 2, (4, 4))
         for n in range(len(full)):
-            barescan._parse_rpc_reply(full[:n])
+            r = barescan._parse_rpc_reply(full[:n])
+            if r.fp:
+                self.assertEqual(r.fp["fp_version"], "", n)
         self.assertEqual(barescan._parse_rpc_reply(full).service, "NFS")
 
     def test_nfs_deep_odd_port(self):

@@ -303,6 +303,48 @@ def smb_server(reply: bytes, netbios: Optional[bytes] = None):
     return h
 
 
+def smb2_error_response(status: int) -> bytes:
+    """SMB2 ERROR response to NEGOTIATE (MS-SMB2 2.2.2), e.g. from an SMB1-only Samba."""
+    header = (b"\xfeSMB" + struct.pack("<HHIHHIIQII", 64, 0, status, 0, 1, 1, 0, 0, 0, 0)
+              + struct.pack("<Q", 0) + b"\x00" * 16)
+    body = struct.pack("<HBBI", 9, 0, 0, 0) + b"\x00"
+    return _nbss(header + body)
+
+
+def smb1_negotiate_response(dialect_index: int, security_mode: int) -> bytes:
+    """SMB1 NEGOTIATE response with NT LM 0.12 parameters (17 words)."""
+    header = b"\xffSMB\x72" + b"\x00" * 4 + b"\x98\x01\xc8" + b"\x00" * 20
+    words = struct.pack("<HBHHIIIIQhB", dialect_index, security_mode, 50, 1, 16644, 65536, 0,
+                        0x8000E3FD, 0, 0, 0)
+    return _nbss(header + bytes([len(words) // 2]) + words + b"\x00\x00")
+
+
+def smb_multi_server(on_smb2: Optional[bytes], on_smb1: Optional[bytes], netbios: Optional[bytes] = None):
+    """
+    Per connection: optional NetBIOS session, then answer an SMB2 request with
+    on_smb2 and an SMB1 request with on_smb1. None means close without a reply,
+    like old srv.sys does with SMB2. Request kinds land in h.kinds.
+    """
+    def h(sock, srv):
+        if netbios is not None:
+            req = sock.recv(4096)
+            if not req.startswith(b"\x81"):
+                return
+            sock.sendall(netbios)
+            if not netbios.startswith(b"\x82"):
+                return
+        req = sock.recv(4096)
+        kind = req[4:8]
+        h.kinds.append(kind)
+        reply = on_smb2 if kind == b"\xfeSMB" else on_smb1 if kind == b"\xffSMB" else None
+        if reply is None:
+            return
+        sock.sendall(reply)
+        _drain(sock)
+    h.kinds = []
+    return h
+
+
 # ------------------------
 # MSSQL (TDS)
 # ------------------------

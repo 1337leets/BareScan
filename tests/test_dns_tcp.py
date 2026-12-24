@@ -53,7 +53,9 @@ class DnsTcp(unittest.TestCase):
         query = barescan._dns_version_query()[2:]
         full = dns_tcp_reply(query, 0, b"9.18.24-1-Debian")
         for n in range(len(full)):
-            barescan._parse_dns_version_reply(full[:n])
+            r = barescan._parse_dns_version_reply(full[:n])
+            if r.fp:
+                self.assertIn(r.fp["fp_version"], ("", "9.18.24-1-Debian"), n)
         self.assertEqual(barescan._parse_dns_version_reply(full).fp["fp_product"], "BIND")
 
     def test_dns_deep_odd_port(self):

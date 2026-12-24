@@ -12,6 +12,13 @@ REFUSE_19C = (b"(DESCRIPTION=(TMP=)(VSNNUM=318767104)(ERR=1189)"
 
 class Oracle(unittest.TestCase):
 
+    def test_oracle_old_text_truncations(self):
+        full = tns_packet(2, b"TNSLSNR for Linux: Version 11.2.0.2.0 - Production")
+        for n in range(len(full)):
+            r = barescan._parse_tns_reply(full[:n])
+            if r.fp:
+                self.assertIn(r.fp["fp_version"], ("", "11.2.0.2.0"), n)
+
     def test_oracle_vsnnum_decode(self):
         self.assertEqual(barescan.oracle_vsnnum(0x0B200200), "11.2.0.2.0")
         self.assertEqual(barescan.oracle_vsnnum(186647296), "11.2.0.3.0")
@@ -49,7 +56,9 @@ class Oracle(unittest.TestCase):
     def test_oracle_truncations(self):
         full = tns_packet(4, REFUSE_19C)
         for n in range(len(full)):
-            barescan._parse_tns_reply(full[:n])
+            r = barescan._parse_tns_reply(full[:n])
+            if r.fp:
+                self.assertIn(r.fp["fp_version"], ("", "19.0.0.0.0"), n)
         self.assertEqual(barescan._parse_tns_reply(full).fp["fp_version"], "19.0.0.0.0")
 
     def test_oracle_deep_odd_port(self):

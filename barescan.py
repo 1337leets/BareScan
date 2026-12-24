@@ -34,6 +34,7 @@ import select
 import socket
 import ssl
 import struct
+import dataclasses
 import threading
 import time
 import warnings
@@ -784,6 +785,8 @@ def parse_rdp_x224_cc(data: bytes) -> Dict[str, Any]:
 class ProbeCtx:
     host_header: str
     timeout: float
+    # run_probes sets this so a handler can open one more counted connection
+    dial: Optional[Callable[[], socket.socket]] = None
 
 
 @dataclass
@@ -990,36 +993,97 @@ def _smb2_negotiate_request() -> bytes:
     return b"\x00" + len(msg).to_bytes(3, "big") + msg
 
 
+def _smb_signing(required: bool) -> str:
+    return "required" if required else "optional"
+
+
 def _parse_smb_reply(data: bytes) -> ProbeResult:
-    """Read dialect and signing requirement from an NBSS-framed negotiate reply."""
+    """Read dialect and signing requirement from an NBSS-framed SMB2 negotiate reply."""
     smb = data[4:]
     if smb.startswith(b"\xffSMB"):
-        return ProbeResult(service="SMB", text="SMB 1 only", raw=data,
-                           fp={"fp_service": "SMB 1", "fp_product": "SMB", "fp_version": "1"})
+        return _parse_smb1_reply(data)
     if not smb.startswith(b"\xfeSMB"):
         return ProbeResult(text=_preview(data), raw=data)
-    body = smb[64:]
-    if len(body) < 6:
-        return ProbeResult(service="SMB", text="SMB", raw=data,
+    generic = ProbeResult(service="SMB", text="SMB", raw=data,
+                          fp={"fp_service": "SMB", "fp_product": "SMB", "fp_version": ""})
+    if len(smb) < 16:
+        return generic
+    status, command = struct.unpack("<IH", smb[8:14])
+    if status != 0:
+        # ERROR response, e.g. a Samba limited to NT1 or a server rejecting the contexts
+        return ProbeResult(service="SMB", text=f"SMB (negotiate refused, status 0x{status:08x})", raw=data,
                            fp={"fp_service": "SMB", "fp_product": "SMB", "fp_version": ""})
+    body = smb[64:]
+    if command != 0 or len(body) < 6 or struct.unpack("<H", body[:2])[0] != 65:
+        return generic
     sec_mode, dialect = struct.unpack("<HH", body[2:6])
     version = _SMB2_DIALECTS.get(dialect, f"0x{dialect:04x}")
-    signing = "required" if sec_mode & 0x02 else "optional"
-    return ProbeResult(service="SMB", text=f"SMB {version} signing={signing}", raw=data,
-                       fp={"fp_service": f"SMB {version}", "fp_product": "SMB", "fp_version": version})
+    return ProbeResult(service="SMB", text=f"SMB {version} signing={_smb_signing(bool(sec_mode & 0x02))}",
+                       raw=data, fp={"fp_service": f"SMB {version}", "fp_product": "SMB", "fp_version": version})
 
 
-def _smb_exchange(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+def _smb1_negotiate_request() -> bytes:
+    """SMB1 NEGOTIATE offering NT LM 0.12 plus the SMB2 upgrade dialects, as old clients send."""
+    header = b"\xffSMB\x72" + struct.pack("<IBHH", 0, 0x18, 0x4003, 0) + b"\x00" * 8 + struct.pack("<HHHHH", 0, 0, 0xFEFF, 0, 0)
+    dialects = b"".join(b"\x02" + d + b"\x00" for d in (b"NT LM 0.12", b"SMB 2.002", b"SMB 2.???"))
+    return _nbss_frame(header + b"\x00" + struct.pack("<H", len(dialects)) + dialects)
+
+
+def _nbss_frame(payload: bytes) -> bytes:
+    return b"\x00" + len(payload).to_bytes(3, "big") + payload
+
+
+def _parse_smb1_reply(data: bytes) -> ProbeResult:
+    """SMB1 NEGOTIATE response: dialect index and security mode from the parameter words."""
+    smb = data[4:]
+    if not smb.startswith(b"\xffSMB") or len(smb) < 5 or smb[4] != 0x72:
+        return ProbeResult(text=_preview(data), raw=data)
+    text = "SMB 1 only"
+    if len(smb) >= 36 and smb[32] >= 1:
+        index, = struct.unpack("<H", smb[33:35])
+        if index == 0xFFFF:
+            text = "SMB 1 (no common dialect)"
+        elif smb[32] >= 17 and len(smb) >= 36:
+            text += f" signing={_smb_signing(bool(smb[35] & 0x08))}"
+    return ProbeResult(service="SMB", text=text, raw=data,
+                       fp={"fp_service": "SMB 1", "fp_product": "SMB", "fp_version": "1"})
+
+
+def _smb_send(sock: socket.socket, ctx: ProbeCtx, packet: bytes) -> bytes:
     try:
-        sock.sendall(_smb2_negotiate_request())
+        sock.sendall(packet)
     except OSError:
-        return ProbeResult()
-    return _parse_smb_reply(_recv_frame(sock, max(0.5, ctx.timeout), _nbss_len))
+        return b""
+    return _recv_frame(sock, max(0.5, ctx.timeout), _nbss_len)
+
+
+def _smb_needs_fallback(res: ProbeResult) -> bool:
+    """SMB1-only servers drop an SMB2 negotiate or answer it with an error status."""
+    return not res.raw or res.text.startswith("SMB (negotiate refused")
+
+
+def _smb_probe(sock: socket.socket, ctx: ProbeCtx, netbios: bool) -> ProbeResult:
+    if netbios:
+        refused = _netbios_session(sock, ctx)
+        if refused is not None:
+            return refused
+    res = _parse_smb_reply(_smb_send(sock, ctx, _smb2_negotiate_request()))
+    if not _smb_needs_fallback(res) or ctx.dial is None:
+        return res
+    # one more connection: ask in SMB1, the only dialect such servers answer
+    try:
+        s2 = ctx.dial()
+    except OSError:
+        return res
+    if netbios and _netbios_session(s2, ctx) is not None:
+        return res
+    r1 = _parse_smb_reply(_smb_send(s2, ctx, _smb1_negotiate_request()))
+    return r1 if r1.service else res
 
 
 def _handle_smb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     """Direct SMB over TCP (445)."""
-    return _smb_exchange(sock, ctx)
+    return _smb_probe(sock, ctx, netbios=False)
 
 
 def _nb_name(name: str, suffix: int) -> bytes:
@@ -1029,8 +1093,8 @@ def _nb_name(name: str, suffix: int) -> bytes:
     return b"\x20" + enc + b"\x00"
 
 
-def _handle_netbios_smb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
-    """SMB over the NetBIOS session service (139): session request first, then negotiate."""
+def _netbios_session(sock: socket.socket, ctx: ProbeCtx) -> Optional[ProbeResult]:
+    """NetBIOS session request (RFC 1002). None when accepted, otherwise the result to report."""
     payload = _nb_name("*SMBSERVER", 0x20) + _nb_name("BARESCAN", 0x00)
     try:
         sock.sendall(b"\x81\x00" + struct.pack(">H", len(payload)) + payload)
@@ -1043,7 +1107,12 @@ def _handle_netbios_smb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
         return ProbeResult(service="NetBIOS-SSN", text="NetBIOS session refused", raw=reply)
     if reply[0] != 0x82:
         return ProbeResult(text=_preview(reply), raw=reply)
-    return _smb_exchange(sock, ctx)
+    return None
+
+
+def _handle_netbios_smb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    """SMB over the NetBIOS session service (139): session request first, then negotiate."""
+    return _smb_probe(sock, ctx, netbios=True)
 
 
 # ------------------------
@@ -1280,8 +1349,9 @@ def _parse_tns_reply(data: bytes) -> ProbeResult:
     if len(data) < 8 or data[4] not in (0x02, 0x04, 0x05) or int.from_bytes(data[:2], "big") < 8:
         return ProbeResult(text=_preview(data), raw=data)
     text_part = data[8:].decode("latin-1")
+    complete = len(data) >= int.from_bytes(data[:2], "big")
     version = ""
-    m = re.search(r"VSNNUM=(\d+)", text_part)
+    m = re.search(r"VSNNUM=(\d+)\)", text_part)
     if m:
         try:
             version = oracle_vsnnum(int(m.group(1)))
@@ -1289,7 +1359,7 @@ def _parse_tns_reply(data: bytes) -> ProbeResult:
             version = ""
     else:
         m = re.search(r"Version\s+(\d+(?:\.\d+){1,4})", text_part)
-        if m:
+        if m and complete:
             version = m.group(1)
     text = "Oracle TNS listener" + (f" {version}" if version else "")
     return ProbeResult(service="Oracle", text=text, raw=data,
@@ -1631,6 +1701,7 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
         res.connections += 1
         return s
 
+    ctx = dataclasses.replace(ctx, dial=new_conn)
     try:
         sock = first_sock
         skip_tls = False

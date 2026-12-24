@@ -8,7 +8,10 @@ import tempfile
 import unittest
 
 import barescan
-from tests.helpers import FakeServer, smb1_response, smb2_negotiate_response, smb_server
+from tests.helpers import (
+    FakeServer, smb1_negotiate_response, smb1_response, smb2_error_response, smb2_negotiate_response,
+    smb_multi_server, smb_server,
+)
 from tests.test_pipeline import run
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -88,6 +91,54 @@ class Smb(unittest.TestCase):
         self.assertEqual(rec["fp_product"], "SMB")
         self.assertEqual(rec["fp_version"], "3.1.1")
         self.assertNotIn("_probe_fp", rec)
+
+
+class SmbReviewFixes(unittest.TestCase):
+
+    def test_smb2_error_not_reported_as_signing_optional(self):
+        h = smb_multi_server(smb2_error_response(0xC00000BB), None)
+        with FakeServer(h) as srv:
+            r = run(srv, 445)
+        self.assertEqual(r.service, "SMB")
+        self.assertEqual(r.text, "SMB (negotiate refused, status 0xc00000bb)")
+        self.assertNotIn("signing", r.text)
+        self.assertEqual(r.fp["fp_version"], "")
+
+    def test_smb1_only_server_drops_smb2(self):
+        h = smb_multi_server(None, smb1_negotiate_response(0, 0x0F))
+        with FakeServer(h) as srv:
+            r = run(srv, 445)
+        self.assertEqual(r.service, "SMB")
+        self.assertEqual(r.text, "SMB 1 only signing=required")
+        self.assertEqual(r.fp["fp_version"], "1")
+        self.assertEqual(h.kinds, [b"\xfeSMB", b"\xffSMB"])
+        self.assertLessEqual(r.connections, 3)
+
+    def test_samba_nt1_error_then_smb1(self):
+        h = smb_multi_server(smb2_error_response(0xC0000002), smb1_negotiate_response(0, 0x03))
+        with FakeServer(h) as srv:
+            r = run(srv, 445)
+        self.assertEqual(r.text, "SMB 1 only signing=optional")
+
+    def test_smb1_fallback_over_netbios_139(self):
+        h = smb_multi_server(None, smb1_negotiate_response(0, 0x03), netbios=POSITIVE)
+        with FakeServer(h) as srv:
+            r = run(srv, 139)
+        self.assertEqual(r.text, "SMB 1 only signing=optional")
+
+    def test_smb2_success_needs_no_fallback(self):
+        h = smb_multi_server(smb2_negotiate_response(0x0311, True), smb1_negotiate_response(0, 0x03))
+        with FakeServer(h) as srv:
+            r = run(srv, 445)
+        self.assertEqual(r.text, "SMB 3.1.1 signing=required")
+        self.assertEqual(h.kinds, [b"\xfeSMB"])
+
+    def test_smb1_reply_truncations(self):
+        full = smb1_negotiate_response(0, 0x0F)
+        for n in range(len(full)):
+            r = barescan._parse_smb1_reply(full[:n])
+            if r.fp:
+                self.assertIn(r.fp["fp_version"], ("", "1"))
 
 
 if __name__ == "__main__":
