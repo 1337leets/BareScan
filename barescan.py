@@ -33,8 +33,10 @@ import select
 import socket
 import ssl
 import time
+import warnings
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Callable, Optional, Dict, Any, List, Tuple, Union
 
 COMMON_PORTS = {
     21: "FTP", 22: "SSH", 23: "TELNET", 25: "SMTP", 53: "DNS",
@@ -504,7 +506,11 @@ def _scanner_tls_context() -> ssl.SSLContext:
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     try:
-        ctx.minimum_version = ssl.TLSVersion.TLSv1
+        # Newer Pythons flag TLSv1 as deprecated. Allowing it is deliberate here,
+        # so keep that warning off the user's console.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1
     except (ValueError, AttributeError):
         pass
     try:
@@ -694,6 +700,165 @@ def parse_rdp_x224_cc(data: bytes) -> Dict[str, Any]:
         out["selected"] = "RDP"
         out["legacy"] = True
     return out
+
+
+# ------------------------
+# Probe table
+# ------------------------
+# Every open port goes through the same pipeline (see run_probes): wait for the
+# server to speak, send the port's priority probe, try TLS if nothing came back,
+# and with --deep walk the rest of this table. Adding a service means adding a
+# row here, not another branch somewhere else.
+
+@dataclass(frozen=True)
+class ProbeCtx:
+    host_header: str
+    timeout: float
+
+
+@dataclass
+class ProbeResult:
+    service: str = ""
+    probe: str = ""
+    text: str = ""
+    raw: bytes = b""
+    tls: Optional[Dict[str, Any]] = None
+    connections: int = 0
+
+
+@dataclass(frozen=True)
+class Probe:
+    name: str
+    payload: Union[None, bytes, Callable[[ProbeCtx], bytes]]
+    ports: Tuple[int, ...]
+    match: Callable[[bytes], str]
+    rare: bool = False
+    handler: Optional[Callable[[socket.socket, ProbeCtx], "ProbeResult"]] = None
+
+
+_SMTP_WORDS = ("smtp", "esmtp", "postfix", "exim", "sendmail", "mail service")
+
+
+def _looks_like_mysql_greeting(raw: bytes) -> bool:
+    """Protocol 10 handshake: 3-byte length, seq, 0x0a, then a NUL-terminated printable version."""
+    if len(raw) < 10 or raw[4] != 0x0A:
+        return False
+    end = raw.find(b"\x00", 5)
+    if end <= 5 or end - 5 > 64:
+        return False
+    version = raw[5:end]
+    return version[:1].isdigit() and all(0x20 < c < 0x7F for c in version)
+
+
+def match_banner(raw: bytes) -> str:
+    """Name the service behind a response, or return "" when unsure."""
+    if not raw:
+        return ""
+    if raw.startswith(b"SSH-"):
+        return "SSH"
+    if raw[0] == 0xFF and len(raw) > 1 and 251 <= raw[1] <= 254:
+        return "TELNET"
+    if raw[:2] == b"\x03\x00" and parse_rdp_x224_cc(raw):
+        return "RDP"
+    if _looks_like_mysql_greeting(raw):
+        return "MySQL"
+
+    text = raw[:4096].decode("latin-1")
+    lower = text.lower()
+    if text.startswith(("HTTP/1.", "HTTP/2")):
+        return "HTTP"
+    if text.startswith("SIP/2.0"):
+        return "SIP"
+    if text.startswith("RFB "):
+        return "VNC"
+    if text.startswith("220"):
+        first_line = lower.split("\n", 1)[0]
+        if any(w in first_line for w in _SMTP_WORDS):
+            return "SMTP"
+        return "FTP"
+    if text.startswith("+OK"):
+        return "POP3"
+    if text.startswith(("* OK", "* PREAUTH")):
+        return "IMAP"
+    if "redis_version" in lower or text.startswith(("-NOAUTH", "-ERR", "-DENIED")):
+        return "Redis"
+    return ""
+
+
+def _match_postgres(raw: bytes) -> str:
+    """Reply to an SSLRequest is exactly one byte, S or N."""
+    return "Postgres" if raw in (b"S", b"N") else ""
+
+
+def _http_get_payload(ctx: ProbeCtx) -> bytes:
+    return (f"GET / HTTP/1.0\r\nHost: {ctx.host_header}\r\n"
+            f"User-Agent: barescan/1.0\r\nConnection: close\r\n\r\n").encode()
+
+
+def _sip_options_payload(ctx: ProbeCtx) -> bytes:
+    h = ctx.host_header
+    callid = f"barescan-{int(time.time() * 1000)}"
+    return (
+        f"OPTIONS sip:{h} SIP/2.0\r\n"
+        f"Via: SIP/2.0/TCP {h};branch=z9hG4bK{callid}\r\n"
+        f"From: <sip:barescan@{h}>;tag=mt{callid}\r\n"
+        f"To: <sip:{h}>\r\n"
+        f"Call-ID: {callid}\r\n"
+        f"CSeq: 1 OPTIONS\r\n"
+        f"Contact: <sip:barescan@{h}>\r\n"
+        f"Max-Forwards: 70\r\n"
+        f"Content-Length: 0\r\n\r\n"
+    ).encode()
+
+
+def _handle_mysql(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    raise NotImplementedError
+
+
+def _handle_rdp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    raise NotImplementedError
+
+
+def _handle_postgres(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    raise NotImplementedError
+
+
+PROBES: List[Probe] = [
+    Probe("null", None, (), match_banner),
+    Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443), match_banner),
+    Probe("smtp-ehlo", b"EHLO scanner.example\r\n", (25, 587), match_banner),
+    Probe("ftp-crlf", b"\r\n", (21,), match_banner),
+    Probe("pop3-quit", b"QUIT\r\n", (110, 995), match_banner),
+    Probe("imap-capability", b"A001 CAPABILITY\r\n", (143, 993), match_banner),
+    Probe("redis-info", b"INFO\r\n", (6379,), match_banner),
+    Probe("vnc-version", b"RFB 003.003\n", (5900,), match_banner, rare=True),
+    Probe("sip-options", _sip_options_payload, (5060,), match_banner, rare=True),
+    Probe("postgres-ssl", None, (5432,), _match_postgres, rare=True, handler=_handle_postgres),
+    Probe("rdp-x224", None, (3389,), match_banner, rare=True, handler=_handle_rdp),
+    Probe("mysql-wait", None, (3306,), match_banner, handler=_handle_mysql),
+]
+
+_PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}
+
+# TLS-first ports and the probe to run inside the TLS session
+TLS_PORTS: Dict[int, str] = {443: "http-get", 8443: "http-get", 993: "imap-capability", 995: "pop3-quit"}
+
+_TLS_NAMES = {"HTTP": "HTTPS", "IMAP": "IMAPS", "POP3": "POP3S", "SMTP": "SMTPS"}
+
+
+def tls_service_name(inner: str) -> str:
+    """Name of a service found inside TLS: HTTP gives HTTPS, nothing gives TLS."""
+    if not inner:
+        return "TLS"
+    return _TLS_NAMES.get(inner, f"{inner}/TLS")
+
+
+def priority_probe(port: int) -> Probe:
+    """The probe sent first on this port. Unknown ports get an HTTP GET."""
+    for p in PROBES[1:]:
+        if port in p.ports:
+            return p
+    return _PROBES_BY_NAME["http-get"]
 
 
 def tcp_probe_banner(ip: str, port: int, timeout: float, host_header: Optional[str] = None, existing_sock: Optional[socket.socket] = None) -> Tuple[str, bytes]:
