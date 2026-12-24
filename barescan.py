@@ -425,6 +425,10 @@ def _extract_ubuntu_from_text(s: str) -> Optional[str]:
 # Banner probing
 # ------------------------
 
+# Upper bound for one read, so a chargen-style or tarpit service cannot keep us reading
+MAX_BANNER_BYTES = 65536
+
+
 def _recv_select_wait(sock: socket.socket, timeout: float, bufsize: int = 8192) -> bytes:
     """
     Waits with select until the socket is readable (for at most `timeout` seconds in total),
@@ -464,7 +468,7 @@ def _recv_select_wait(sock: socket.socket, timeout: float, bufsize: int = 8192) 
             # try to get the remaining data within a short time as well (drain)
             try:
                 sock.setblocking(0)
-                while True:
+                while len(out) < MAX_BANNER_BYTES:
                     try:
                         more = sock.recv(bufsize)
                         if not more:
@@ -859,6 +863,185 @@ def priority_probe(port: int) -> Probe:
         if port in p.ports:
             return p
     return _PROBES_BY_NAME["http-get"]
+
+
+# Probes that add detail even after the banner already named the service
+_DETAIL_PROBES = ("smtp-ehlo", "imap-capability")
+
+
+def _preview(raw: bytes) -> str:
+    return raw.decode("latin-1").strip()
+
+
+def _exchange(sock: socket.socket, probe: Probe, ctx: ProbeCtx, wait: float) -> bytes:
+    """Send a probe's payload (if any) and collect the reply."""
+    payload = probe.payload(ctx) if callable(probe.payload) else probe.payload
+    if payload:
+        try:
+            sock.sendall(payload)
+        except OSError:
+            return b""
+    try:
+        return _recv_select_wait(sock, wait)
+    except (OSError, ValueError):
+        return b""
+
+
+def _run_one(sock: socket.socket, probe: Probe, ctx: ProbeCtx) -> ProbeResult:
+    """Run one probe on a socket and return what it found (service may be empty)."""
+    if probe.handler is not None:
+        r = probe.handler(sock, ctx)
+        r.probe = r.probe or probe.name
+        return r
+    raw = _exchange(sock, probe, ctx, max(0.5, ctx.timeout))
+    return ProbeResult(service=probe.match(raw) if raw else "", probe=probe.name,
+                       text=_preview(raw), raw=raw)
+
+
+def _tls_session(sock: socket.socket, ctx: ProbeCtx, inner: Probe, res: ProbeResult,
+                 keep: List[socket.socket]) -> bool:
+    """
+    Try TLS on sock. On success fill res (service, tls, text, raw) and return True.
+    The wrapped socket is appended to keep so the caller closes it.
+    """
+    try:
+        sock.settimeout(min(ctx.timeout + 1.5, 5.0))
+        ss = _scanner_tls_context().wrap_socket(sock, server_hostname=_tls_server_name(ctx.host_header))
+    except (OSError, ValueError):
+        return False
+    keep.append(ss)
+    try:
+        ss.settimeout(min(max(ctx.timeout, 0.5), 10.0))
+    except OSError:
+        pass
+    line, cert, der = _tls_peer_summary(ss)
+    tls_info: Dict[str, Any] = dict(cert)
+    try:
+        tls_info["version"] = ss.version()
+    except Exception:
+        pass
+    res.tls = tls_info
+
+    name = "null"
+    try:
+        raw = _recv_select_wait(ss, min(ctx.timeout, 0.5))
+    except (OSError, ValueError):
+        raw = b""
+    if not raw:
+        raw = _exchange(ss, inner, ctx, max(0.5, ctx.timeout))
+        name = inner.name
+    if raw:
+        res.raw, res.text = raw, _preview(raw)
+        res.service = tls_service_name(inner.match(raw) or match_banner(raw))
+        res.probe = f"tls+{name}"
+    else:
+        # The handshake itself is the server's answer, so the port is not silent
+        res.raw, res.text = der, f"TLS {line}" if line else "TLS"
+        res.service, res.probe = "TLS", "tls"
+    return True
+
+
+def run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
+               dial: Callable[[], socket.socket], deep: bool = False) -> ProbeResult:
+    """
+    Identify the service on an open TCP port.
+
+    1. Known TLS port: TLS on first_sock. If the handshake fails, continue in
+       plain text on one new connection and skip step 4.
+    2. Wait for the server to speak (SSH, FTP, SMTP, MySQL ... talk first).
+    3. Send the port's priority probe on the same socket (HTTP GET on unknown ports).
+    4. Nothing at all came back: try TLS on a new connection.
+    5. With deep=True, try every remaining probe, one connection each.
+
+    Default mode uses at most 3 connections. first_sock belongs to the caller,
+    every socket dialled here is closed here.
+    """
+    res = ProbeResult(connections=1)
+    opened: List[socket.socket] = []
+    tried = set()
+
+    def new_conn() -> socket.socket:
+        s = dial()
+        opened.append(s)
+        res.connections += 1
+        return s
+
+    try:
+        sock = first_sock
+        skip_tls = False
+        if port in TLS_PORTS:
+            if _tls_session(first_sock, ctx, _PROBES_BY_NAME[TLS_PORTS[port]], res, opened):
+                return res
+            skip_tls = True
+            try:
+                sock = new_conn()
+            except OSError:
+                return res
+
+        # 2. wait
+        tried.add("null")
+        try:
+            raw = _recv_select_wait(sock, min(ctx.timeout, 0.5))
+        except (OSError, ValueError):
+            raw = b""
+        prio = priority_probe(port)
+        if raw:
+            res.raw, res.text, res.service, res.probe = raw, _preview(raw), match_banner(raw), "null"
+            if res.service and prio.name not in _DETAIL_PROBES:
+                return res
+
+        # 3. priority probe on the same connection
+        tried.add(prio.name)
+        r = _run_one(sock, prio, ctx)
+        if r.raw:
+            if res.raw:
+                # banner plus the probe's reply, e.g. SMTP greeting then EHLO capabilities
+                res.raw += r.raw
+                res.text = _preview(res.raw)
+                if not res.service:
+                    res.service, res.probe = r.service, r.probe
+            else:
+                res.service, res.probe, res.text, res.raw = r.service, r.probe, r.text, r.raw
+            if r.tls:
+                res.tls = r.tls
+        if res.service:
+            return res
+
+        # 4. TLS on a new connection
+        if not res.raw and not skip_tls:
+            tried.add("tls")
+            try:
+                s = new_conn()
+            except OSError:
+                s = None
+            if s is not None and _tls_session(s, ctx, _PROBES_BY_NAME["http-get"], res, opened):
+                return res
+
+        # 5. deep: the rest of the table, one connection per probe
+        if deep:
+            for p in PROBES:
+                if p.name in tried:
+                    continue
+                try:
+                    s = new_conn()
+                except OSError:
+                    break
+                try:
+                    r = _run_one(s, p, ctx)
+                except (OSError, ValueError):
+                    continue
+                if r.service:
+                    res.service, res.probe, res.text, res.raw = r.service, r.probe, r.text, r.raw
+                    if r.tls:
+                        res.tls = r.tls
+                    return res
+        return res
+    finally:
+        for s in opened:
+            try:
+                s.close()
+            except OSError:
+                pass
 
 
 def tcp_probe_banner(ip: str, port: int, timeout: float, host_header: Optional[str] = None, existing_sock: Optional[socket.socket] = None) -> Tuple[str, bytes]:
