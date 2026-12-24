@@ -101,7 +101,7 @@ Every open TCP port goes through the same steps, and the service is named from w
 
 1. Wait briefly on the open connection, because SSH, FTP, SMTP, POP3, IMAP, MySQL and VNC speak first.
 2. Send the probe registered for that port on the same connection. Unknown ports get an HTTP GET, since HTTP is the most common service on odd ports.
-3. If nothing at all came back, open a second connection and try TLS. When the handshake works the first two steps run again inside the TLS session, so HTTPS on 4443 is reported as HTTPS together with its certificate.
+3. If nothing at all came back, or the reply was a TLS server complaining about plaintext (a TLS alert record or an error page such as nginx's "plain HTTP request was sent to HTTPS port"), open a second connection and try TLS. When the handshake works the first two steps run again inside the TLS session, so HTTPS on 4443 is reported as HTTPS together with its certificate.
 4. With `--deep`, every remaining probe in the table is tried on its own connection until one matches.
 
 Known TLS ports (443, 8443, 993, 995) start with TLS directly and fall back to plain text if the handshake fails. In the default mode a port costs at most three connections. Probes never send credentials or try to log in, and RDP stops right after the TLS handshake.

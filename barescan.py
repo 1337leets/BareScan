@@ -933,6 +933,24 @@ def _preview(raw: bytes) -> str:
     return raw.decode("latin-1").strip()
 
 
+# Replies that TLS servers give to a plaintext client
+_TLS_COMPLAINTS = (
+    b"plain http request was sent to https port",      # nginx
+    b"http request to an https server",                # Go net/http
+    b"speaking plain http to an ssl-enabled server",   # Apache
+)
+
+
+def _hints_tls(raw: bytes) -> bool:
+    """True if a plaintext reply says the server actually expects TLS."""
+    if not raw:
+        return False
+    if raw[0] == 0x15 and raw[1:2] == b"\x03":   # TLS alert record
+        return True
+    lower = raw[:4096].lower()
+    return any(c in lower for c in _TLS_COMPLAINTS)
+
+
 def _exchange(sock: socket.socket, probe: Probe, ctx: ProbeCtx, wait: float) -> bytes:
     """Send a probe's payload (if any) and collect the reply."""
     payload = probe.payload(ctx) if callable(probe.payload) else probe.payload
@@ -1060,21 +1078,29 @@ def run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                 res.text = _preview(res.raw)
                 if not res.service:
                     res.service, res.probe = r.service, r.probe
+                elif prio.name == "smtp-ehlo" and r.raw.startswith(b"250"):
+                    # A bare "220 host ready" greeting reads as FTP, but only an
+                    # SMTP server answers EHLO with 250
+                    res.service = "SMTP"
             else:
                 res.service, res.probe, res.text, res.raw = r.service, r.probe, r.text, r.raw
             if r.tls:
                 res.tls = r.tls
-        if res.service:
+        tls_hint = _hints_tls(res.raw)
+        if res.service and not tls_hint:
             return res
 
-        # 4. TLS on a new connection
-        if not res.raw and not skip_tls:
+        # 4. TLS on a new connection. Also when the plaintext reply was a TLS
+        # server complaining about plaintext (alert record or "use HTTPS" page).
+        if (not res.raw or tls_hint) and not skip_tls:
             tried.add("tls")
             try:
                 s = new_conn()
             except OSError:
                 s = None
-            if s is not None and _tls_session(s, ctx, _PROBES_BY_NAME["http-get"], res, opened):
+            if s is not None and _tls_session(s, ctx, prio, res, opened):
+                return res
+            if res.service:
                 return res
 
         # 5. deep: the rest of the table, one connection per probe

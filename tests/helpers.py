@@ -227,6 +227,27 @@ def postgres_ssl(answer: bytes):
     return h
 
 
+def tls_or_plain(plain_reply: bytes):
+    """
+    A TLS service that answers plaintext clients with plain_reply (an alert record
+    or an error page) and serves HTTP to TLS clients.
+    """
+    def h(sock, srv):
+        first = sock.recv(1, socket.MSG_PEEK)
+        if first == b"\x16":
+            t = srv.wrap_tls(sock)
+            try:
+                if t.recv(4096).startswith((b"GET", b"HEAD")):
+                    t.sendall(b"HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\nContent-Length: 0\r\n\r\n")
+                _drain(t)
+            finally:
+                t.close()
+        else:
+            sock.recv(4096)
+            sock.sendall(plain_reply)
+    return h
+
+
 def _drain(sock) -> None:
     try:
         while sock.recv(4096):

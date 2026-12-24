@@ -7,6 +7,7 @@ import unittest
 import barescan
 from tests.helpers import (
     HAVE_TLS, FakeServer, banner, close_now, connect, endless, reply_after, silent, stop_after_first,
+    tls_or_plain,
 )
 
 T = 0.5
@@ -130,6 +131,53 @@ class Pipeline(unittest.TestCase):
         with FakeServer(stop_after_first) as srv:
             r = run(srv, 9997, deep=True)
         self.assertEqual(r.service, "")
+
+
+class ReviewFixes(unittest.TestCase):
+
+    def test_minimal_smtp_banner_on_port_25_is_smtp(self):
+        # RFC 5321 does not require the word SMTP in the greeting
+        for greeting in (b"220 mx1.example.net ready\r\n", b"220 ****************\r\n"):
+            def smtp(sock, srv, g=greeting):
+                sock.sendall(g)
+                if sock.recv(100).startswith(b"EHLO"):
+                    sock.sendall(b"250-mx1.example.net\r\n250 8BITMIME\r\n")
+            with FakeServer(smtp) as srv:
+                r = run(srv, 25)
+            self.assertEqual(r.service, "SMTP", greeting)
+
+    def test_ftp_banner_on_port_21_stays_ftp(self):
+        with FakeServer(banner(b"220 ready\r\n")) as srv:
+            r = run(srv, 21)
+        self.assertEqual(r.service, "FTP")
+
+    @unittest.skipUnless(HAVE_TLS, "openssl missing")
+    def test_inner_tls_probe_uses_port_probe(self):
+        # Redis behind TLS on its usual port: the TLS session must get INFO, not GET
+        redis = reply_after(b"INFO", b"$20\r\n# Server\r\nredis_version:7.2.4\r\n")
+        with FakeServer(redis, tls=True) as srv:
+            r = run(srv, 6379)
+        self.assertEqual(r.service, "Redis/TLS")
+        self.assertEqual(r.probe, "tls+redis-info")
+
+    @unittest.skipUnless(HAVE_TLS, "openssl missing")
+    def test_tls_alert_reply_still_tries_tls(self):
+        # Java / SChannel style: answer a plaintext request with a TLS alert record
+        with FakeServer(tls_or_plain(b"\x15\x03\x01\x00\x02\x02\x46")) as srv:
+            r = run(srv, 4443)
+        self.assertEqual(r.service, "HTTPS")
+        self.assertIn("nginx/1.24.0", r.text)
+        self.assertLessEqual(r.connections, 3)
+
+    @unittest.skipUnless(HAVE_TLS, "openssl missing")
+    def test_plain_http_to_https_port_message_tries_tls(self):
+        # nginx: "400 The plain HTTP request was sent to HTTPS port"
+        msg = (b"HTTP/1.1 400 Bad Request\r\nServer: nginx\r\n\r\n"
+               b"<center>The plain HTTP request was sent to HTTPS port</center>")
+        with FakeServer(tls_or_plain(msg)) as srv:
+            r = run(srv, 4443)
+        self.assertEqual(r.service, "HTTPS")
+        self.assertIsNotNone(r.tls)
 
 
 if __name__ == "__main__":
