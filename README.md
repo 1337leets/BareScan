@@ -11,6 +11,12 @@ Minimal, low-noise network service fingerprinting tool using conservative banner
 - TLS is tried on unknown ports that stay silent, and the certificate subject, issuer, expiry and self-signed status are reported
 - RDP security negotiation (classic RDP, TLS, CredSSP or a negotiation failure) without sending any credentials
 - Optional `--deep` mode that tries every probe on ports that stay unidentified
+- SMB dialect and whether signing is required (445, and 139 through a NetBIOS session)
+- Microsoft SQL Server version, release year and encryption setting from the TDS pre-login reply
+- LDAP and LDAPS root DSE read without a bind, which shows Active Directory, the domain and the host name
+- Oracle TNS listener version when the listener reports it
+- DNS server software and version from a `version.bind` query over TCP
+- NFS detection through an RPC NULL call
 - Service fingerprinting with canonical product/version extraction
 - Preservation of packaging/revision tokens (e.g. `Debian-5+deb11u5`) in displayed versions
 - **Evidence-based TCP state model** — distinguishes `open`, `closed`, and `filtered` using the actual `connect()` errno, instead of lumping every non-open port into one bucket
@@ -119,6 +125,14 @@ Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for S
 - Banner collection uses latin-1 decoding to preserve byte values 1:1 (UTF-8 with `errors=ignore` silently corrupts binary handshakes).
 - TCP state is derived from the `connect()` errno, not from a single open/closed flag.
 - Telnet servers start with IAC option negotiation. BareScan reads that first burst without answering it, removes the IAC commands to find any text banner, and otherwise guesses the server from the set of options it offered. For example the Windows telnet service asks for AUTHENTICATION and NEW-ENVIRON, which Unix telnetd usually does not.
+- SMB: one SMB2 NEGOTIATE offering dialects 2.0.2 to 3.1.1. On 139 a NetBIOS session request comes first. No session setup follows, so nothing is authenticated.
+- MSSQL: one TDS PRELOGIN packet. The reply carries the server version and encryption setting before any login.
+- LDAP: an anonymous search of the root DSE followed by an unbind. No bind request is sent. On 636 the same search runs inside TLS.
+- Oracle: a TNS CONNECT that asks only for the listener version. Newer listeners refuse it but still include an encoded version number, which BareScan decodes.
+- DNS: a CHAOS class TXT query for `version.bind`. Many servers hide or refuse it, which is reported as version hidden.
+- NFS: the NULL procedure of NFS version 3. It has no effect on the server and only shows whether the RPC program answers.
+
+These probes are all read only and follow the protocol specifications. They have been tested against simulated servers built from those specifications, not against every real implementation, so an unusual server may answer in a way that is not recognised yet.
 
 ## Testing
 
