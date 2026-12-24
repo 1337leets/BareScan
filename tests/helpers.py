@@ -373,6 +373,31 @@ def ldap_rootdse_server(attrs, result_code: int = 0):
     return h
 
 
+# ------------------------
+# Oracle TNS
+# ------------------------
+
+def tns_packet(packet_type: int, data: bytes) -> bytes:
+    """TNS reply. REFUSE (4) carries reasons and a data length before the text."""
+    if packet_type == 4:
+        body = b"\x22\x00" + struct.pack(">H", len(data)) + data
+    else:
+        body = struct.pack(">H", len(data)) + data
+    return struct.pack(">HHBBH", 8 + len(body), 0, packet_type, 0, 0) + body
+
+
+def tns_server(packet_type: int, data: bytes):
+    def h(sock, srv):
+        req = sock.recv(4096)
+        if len(req) < 8 or req[4] != 0x01:
+            return
+        h.requests.append(req)
+        sock.sendall(tns_packet(packet_type, data))
+        _drain(sock)
+    h.requests = []
+    return h
+
+
 def _drain(sock) -> None:
     try:
         while sock.recv(4096):

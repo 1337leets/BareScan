@@ -1247,6 +1247,63 @@ def _handle_ldap(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return res
 
 
+# ------------------------
+# Oracle TNS listener
+# ------------------------
+
+_TNS_CONNECT_DATA = b"(CONNECT_DATA=(COMMAND=version))"
+_TNS_DATA_OFFSET = 58
+
+
+def _tns_connect_request() -> bytes:
+    """TNS CONNECT asking the listener for its version. No service name, no login."""
+    total = _TNS_DATA_OFFSET + len(_TNS_CONNECT_DATA)
+    header = struct.pack(">HHBBH", total, 0, 0x01, 0, 0)
+    body = struct.pack(">HHHHHHHHHHIBB", 0x0136, 0x012C, 0, 0x0800, 0x7FFF, 0x7F08, 0, 0x0100,
+                       len(_TNS_CONNECT_DATA), _TNS_DATA_OFFSET, 0, 0x41, 0x41)
+    pad = _TNS_DATA_OFFSET - len(header) - len(body)
+    return header + body + b"\x00" * pad + _TNS_CONNECT_DATA
+
+
+def _tns_len(buf: bytes) -> Optional[int]:
+    return int.from_bytes(buf[:2], "big") if len(buf) >= 2 else None
+
+
+def oracle_vsnnum(n: int) -> str:
+    """VSNNUM from a listener reply: hex digits AABCCDEE give AA.B.CC.D.EE in decimal."""
+    h = f"{n:08x}"
+    return ".".join(str(int(x, 16)) for x in (h[0:2], h[2], h[3:5], h[5], h[6:8]))
+
+
+def _parse_tns_reply(data: bytes) -> ProbeResult:
+    """ACCEPT (2), REFUSE (4) or REDIRECT (5) all mean a TNS listener answered."""
+    if len(data) < 8 or data[4] not in (0x02, 0x04, 0x05) or int.from_bytes(data[:2], "big") < 8:
+        return ProbeResult(text=_preview(data), raw=data)
+    text_part = data[8:].decode("latin-1")
+    version = ""
+    m = re.search(r"VSNNUM=(\d+)", text_part)
+    if m:
+        try:
+            version = oracle_vsnnum(int(m.group(1)))
+        except ValueError:
+            version = ""
+    else:
+        m = re.search(r"Version\s+(\d+(?:\.\d+){1,4})", text_part)
+        if m:
+            version = m.group(1)
+    text = "Oracle TNS listener" + (f" {version}" if version else "")
+    return ProbeResult(service="Oracle", text=text, raw=data,
+                       fp={"fp_service": "Oracle TNS", "fp_product": "Oracle TNS listener", "fp_version": version})
+
+
+def _handle_oracle(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(_tns_connect_request())
+    except OSError:
+        return ProbeResult()
+    return _parse_tns_reply(_recv_frame(sock, max(0.5, ctx.timeout), _tns_len))
+
+
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
     Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443), match_banner),
@@ -1264,6 +1321,7 @@ PROBES: List[Probe] = [
     Probe("netbios-smb", None, (139,), match_banner, handler=_handle_netbios_smb),
     Probe("mssql-prelogin", None, (1433,), match_banner, handler=_handle_mssql),
     Probe("ldap-rootdse", None, (389,), match_banner, handler=_handle_ldap),
+    Probe("oracle-tns", None, (1521,), match_banner, handler=_handle_oracle),
 ]
 
 _PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}
