@@ -194,7 +194,7 @@ def rdp(selected: Optional[int] = None, failure: Optional[int] = None, legacy: b
     return h
 
 
-def mysql_greeting(version: bytes = b"8.0.36") -> bytes:
+def mysql_greeting(version: bytes = b"8.0.36", plugin: bytes = b"mysql_native_password") -> bytes:
     """A protocol 10 handshake packet as a MySQL server sends on connect."""
     payload = (
         b"\x0a" + version + b"\x00"
@@ -207,7 +207,7 @@ def mysql_greeting(version: bytes = b"8.0.36") -> bytes:
         + b"\x15"                        # auth data length
         + b"\x00" * 10                   # reserved
         + b"ijklmnopqrst\x00"            # auth data part 2
-        + b"mysql_native_password\x00"
+        + plugin + b"\x00"
     )
     return struct.pack("<I", len(payload))[:3] + b"\x00" + payload
 

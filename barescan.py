@@ -20,7 +20,7 @@ Responsible use:
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 import argparse
 import base64
@@ -1147,7 +1147,8 @@ def tcp_probe_banner(ip: str, port: int, timeout: float, host_header: Optional[s
 # ------------------------
 # Fingerprinting helpers & improved logic
 # ------------------------
-def fingerprint_banner(port: int, banner_text: str, raw_bytes: Optional[bytes] = None) -> Optional[Dict[str, Any]]:
+def fingerprint_banner(port: int, banner_text: str, raw_bytes: Optional[bytes] = None,
+                       service_hint: str = "") -> Optional[Dict[str, Any]]:
     """
     Return fingerprint dict:
       {
@@ -1296,7 +1297,7 @@ def fingerprint_banner(port: int, banner_text: str, raw_bytes: Optional[bytes] =
             return {"fp_service": fp_service, "fp_product": canon, "fp_version": ver, "raw_distro": ""}
 
     # 3) FTP banners
-    if port == 21 or "ftp" in lower:
+    if port == 21 or service_hint == "FTP" or "ftp" in lower:
         first = b.splitlines()[0].strip() if b.splitlines() else ""
         if "vsftpd" in lower:
             mm = re.search(r"vsftpd[/ ]?([0-9\.]+)?", lower)
@@ -1315,7 +1316,7 @@ def fingerprint_banner(port: int, banner_text: str, raw_bytes: Optional[bytes] =
         return {"fp_service": "FTP", "fp_product": "", "fp_version": "?", "raw_distro": ""}
 
     # 4) SSH generic
-    if port == 22 or "ssh" in lower:
+    if port == 22 or service_hint == "SSH" or "ssh" in lower:
         m_open = re.search(r"OpenSSH[_\-/ ]?([0-9A-Za-z\.\-p]+)", b, flags=re.I)
         if m_open:
             ver = m_open.group(1)
@@ -1342,7 +1343,7 @@ def fingerprint_banner(port: int, banner_text: str, raw_bytes: Optional[bytes] =
             return {"fp_service": f"SSH {proto_sv}", "fp_product": prod, "fp_version": "?", "raw_distro": ""}
 
     # 5) SMTP heuristics
-    if port in (25, 587) or "smtp" in lower:
+    if port in (25, 587) or service_hint == "SMTP" or "smtp" in lower:
         if "exim" in lower:
             mm = re.search(r"exim/?\s*([0-9\.]+)?", lower)
             return {"fp_service": "SMTP", "fp_product": "Exim", "fp_version": (mm.group(1) if mm and mm.group(1) else "?"), "raw_distro": ""}
@@ -1374,7 +1375,7 @@ def fingerprint_banner(port: int, banner_text: str, raw_bytes: Optional[bytes] =
         _bhead[i] == 0xff and i + 1 < len(_bhead) and _bhead[i+1] in (0xfb, 0xfc, 0xfd, 0xfe)
         for i in range(len(_bhead))
     )
-    if port == 23 or _has_iac_cmd:
+    if port == 23 or service_hint == "TELNET" or _has_iac_cmd:
         has_iac = _has_iac_cmd
         # Extract any trailing text banner by structurally removing IAC triplets from the
         # raw bytes (option bytes like 0x24 '$' or 0x27 ' are printable, so a char-class
@@ -1397,7 +1398,7 @@ def fingerprint_banner(port: int, banner_text: str, raw_bytes: Optional[bytes] =
         text_after = re.sub(r"[\x00-\x08\x0e-\x1f]", "", text_after)
         text_after = re.sub(r"\s+", " ", text_after).strip()
         # explicit text banner wins when present
-        if "microsoft telnet" in text_after.lower() or (has_iac and port == 23 and "microsoft" in lower):
+        if "microsoft telnet" in text_after.lower() or (has_iac and (port == 23 or service_hint == "TELNET") and "microsoft" in lower):
             return {"fp_service": "Telnet", "fp_product": "Microsoft Telnet", "fp_version": "?", "raw_distro": ""}
         if "telnetd" in text_after.lower() or "bsd" in text_after.lower():
             mm = re.search(r"telnetd[/ ]?([0-9\.]+)?", text_after, flags=re.I)
@@ -1454,7 +1455,7 @@ def fingerprint_banner(port: int, banner_text: str, raw_bytes: Optional[bytes] =
 
     # 6) MySQL/MariaDB handshake parsing
     # If we have raw bytes (handshake), try strict parse first (most reliable for MySQL/MariaDB)
-    if raw_bytes and (port == 3306 or "mysql" in (banner_text or "").lower() or "mariadb" in (banner_text or "").lower()):
+    if raw_bytes and (port == 3306 or service_hint == "MySQL" or "mysql" in (banner_text or "").lower() or "mariadb" in (banner_text or "").lower()):
         parsed = _parse_mysql_handshake_raw(raw_bytes)
         if parsed:
             proto = parsed.get("proto")  # may be None or '5.5.5'
@@ -1477,7 +1478,7 @@ def fingerprint_banner(port: int, banner_text: str, raw_bytes: Optional[bytes] =
                 "fp_version": fp_version,
                 "raw_distro": pack or ""
             }
-    if port == 3306 or "mysql" in lower or "mariadb" in lower:
+    if port == 3306 or service_hint == "MySQL" or "mysql" in lower or "mariadb" in lower:
         # 1) explicit proto-marker + version + -MariaDB (e.g. '5.5.5-10.3.29-MariaDB')
         m = re.search(r"\b([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+\.[0-9]+\.[0-9]+)-mariadb", b, flags=re.I)
         if m:
@@ -1772,7 +1773,21 @@ def sanitize_for_json(rec: Dict[str, Any], dns_query_for: Optional[str] = None, 
 # ------------------------
 # Scanning workers
 # ------------------------
-def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: bool, host_header: str) -> Dict[str, Any]:
+def _merge_service_name(port_name: str, detected: str) -> str:
+    """
+    Service label for the result. The port table's name stays when the detected
+    service is the same family (8080 stays HTTP-Alt), otherwise what the server
+    actually answered wins (SSH on 2222 is reported as SSH).
+    """
+    if not detected:
+        return port_name
+    if port_name and detected.upper() in port_name.upper():
+        return port_name
+    return detected
+
+
+def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: bool, host_header: str,
+                 deep: bool = False) -> Dict[str, Any]:
     r: Dict[str, Any] = {"proto": "tcp", "port": port, "service": COMMON_PORTS.get(port, ""), "state": "closed", "banner": ""}
     last_err = None
     for _ in range(max(1, retries)):
@@ -1783,15 +1798,19 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
             if err == 0:
                 r["state"] = "open"
                 if need_banner:
-                    # Default: handshake oldu ama henüz veri gelmedi.
-                    # Bu, SYN-proxy / ISP tarpit tespitinin temel sinyali.
+                    # Default: the handshake completed but no data has arrived yet.
+                    # This is the main signal for SYN-proxy / ISP tarpit detection.
                     r["responsive"] = False
                     try:
-                        # Pass the open socket, so no new connection is opened
-                        text, raw = tcp_probe_banner(ip, port, timeout, host_header, existing_sock=s)
-                        r["banner"] = text or ""
-                        if raw:
-                            r["_raw_banner"] = raw
+                        # The open socket becomes the pipeline's first connection
+                        res = tcp_probe(ip, port, timeout, host_header, existing_sock=s, deep=deep)
+                        r["banner"] = res.text[:4000]
+                        r["probe"] = res.probe
+                        r["service"] = _merge_service_name(r["service"], res.service)
+                        if res.tls is not None:
+                            r["tls"] = res.tls
+                        if res.raw:
+                            r["_raw_banner"] = res.raw
                             r["responsive"] = True   # we got real bytes, so there is an application layer
                     except Exception:
                         r["banner"] = r.get("banner", "")
@@ -1912,6 +1931,7 @@ def main() -> None:
     p.add_argument("--banner", action="store_true", help="grab full banners (JSON); console shows short preview only when fingerprint not used")
     p.add_argument("--raw", action="store_true", help="include raw banner bytes (base64) in JSON output (use with --banner)")
     p.add_argument("--retries", type=int, default=1, help="connect retries")
+    p.add_argument("--deep", action="store_true", help="try every probe on ports that stay unidentified (more connections)")
     p.add_argument("--open", action="store_true", help="print only open ports")
     p.add_argument("--json", help="write results to JSON file")
     p.add_argument("--dns-domain", default=None, help="custom domain used for UDP/53 queries (overrides using target if specified)")
@@ -1969,7 +1989,8 @@ def main() -> None:
     start_ts = datetime.now(timezone.utc).isoformat()
     start_time = time.time()
 
-    need_banner_flag = (args.banner or args.fingerprint)
+    # --deep only makes sense with probing, so it switches probing on by itself
+    need_banner_flag = (args.banner or args.fingerprint or args.deep)
 
     future_to_key: Dict[Any, Tuple[str,int]] = {}
     all_banner_texts: List[str] = []
@@ -1980,7 +2001,7 @@ def main() -> None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=actual_threads) as ex:
             for proto, port in ordered_keys:
                 if proto == "tcp":
-                    fut = ex.submit(tcp_scan_one, ip, port, args.timeout, args.retries, need_banner_flag, host_header)
+                    fut = ex.submit(tcp_scan_one, ip, port, args.timeout, args.retries, need_banner_flag, host_header, args.deep)
                 else:
                     fut = ex.submit(udp_scan_one, ip, port, args.timeout, domain_for_query, need_banner_flag)
                 future_to_key[fut] = (proto, port)
@@ -2018,7 +2039,8 @@ def main() -> None:
 
                     # fingerprinting when requested
                     if args.fingerprint:
-                        info = fingerprint_banner(rec.get("port"), banner_text, rec.get("_raw_banner"))
+                        info = fingerprint_banner(rec.get("port"), banner_text, rec.get("_raw_banner"),
+                                                  service_hint=rec.get("service", ""))
                         if info:
                             rec["fp_service"] = info.get("fp_service","")
                             rec["fp_product"] = info.get("fp_product","")
