@@ -1304,6 +1304,89 @@ def _handle_oracle(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return _parse_tns_reply(_recv_frame(sock, max(0.5, ctx.timeout), _tns_len))
 
 
+# ------------------------
+# DNS over TCP: CHAOS TXT version.bind
+# ------------------------
+
+_DNS_VERSION_ID = 0x4253
+_DNS_PRODUCTS = (("dnsmasq", "dnsmasq"), ("unbound", "Unbound"), ("powerdns", "PowerDNS"),
+                 ("microsoft", "Microsoft DNS"))
+
+
+def _dns_version_query() -> bytes:
+    """version.bind TXT in class CHAOS, with the 2-byte TCP length prefix."""
+    msg = (struct.pack(">HHHHHH", _DNS_VERSION_ID, 0x0000, 1, 0, 0, 0)
+           + b"\x07version\x04bind\x00" + struct.pack(">HH", 16, 3))
+    return struct.pack(">H", len(msg)) + msg
+
+
+def _dns_tcp_len(buf: bytes) -> Optional[int]:
+    return 2 + int.from_bytes(buf[:2], "big") if len(buf) >= 2 else None
+
+
+def _dns_skip_name(msg: bytes, pos: int) -> int:
+    """Position after a (possibly compressed) domain name."""
+    while True:
+        n = msg[pos]
+        if n == 0:
+            return pos + 1
+        if n & 0xC0 == 0xC0:
+            return pos + 2
+        pos += 1 + n
+
+
+def _parse_dns_version_reply(data: bytes) -> ProbeResult:
+    msg = data[2:]
+    if len(msg) < 12:
+        return ProbeResult(text=_preview(data), raw=data)
+    qid, flags, qd, an = struct.unpack(">HHHH", msg[:8])
+    if qid != _DNS_VERSION_ID or not flags & 0x8000:
+        return ProbeResult(text=_preview(data), raw=data)
+    hidden = ProbeResult(service="DNS", text="DNS (version hidden)", raw=data,
+                         fp={"fp_service": "DNS", "fp_product": "", "fp_version": ""})
+    if flags & 0x000F or an == 0:
+        return hidden
+    try:
+        pos = 12
+        for _ in range(qd):
+            pos = _dns_skip_name(msg, pos) + 4
+        pos = _dns_skip_name(msg, pos)
+        rtype, _, _, rdlen = struct.unpack(">HHIH", msg[pos:pos + 10])
+        rdata = msg[pos + 10:pos + 10 + rdlen]
+        if rtype != 16 or len(rdata) < rdlen:
+            return hidden
+        parts, i = [], 0
+        while i < len(rdata):
+            ln = rdata[i]
+            parts.append(rdata[i + 1:i + 1 + ln])
+            i += 1 + ln
+        txt = b"".join(parts).decode("latin-1").strip()
+    except (IndexError, struct.error):
+        return hidden
+    if not txt:
+        return hidden
+    lower = txt.lower()
+    product = next((name for key, name in _DNS_PRODUCTS if key in lower), "")
+    if product:
+        m = re.search(r"(\d+(?:\.\d+)+\S*)", txt)
+        version = m.group(1) if m else ""
+    elif txt[0].isdigit():
+        product, version = "BIND", txt
+    else:
+        product, version = txt, ""
+    text = f"DNS {product} {version}" if version else f"DNS {txt}"
+    return ProbeResult(service="DNS", text=text, raw=data,
+                       fp={"fp_service": "DNS", "fp_product": product, "fp_version": version})
+
+
+def _handle_dns_tcp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(_dns_version_query())
+    except OSError:
+        return ProbeResult()
+    return _parse_dns_version_reply(_recv_frame(sock, max(0.5, ctx.timeout), _dns_tcp_len))
+
+
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
     Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443), match_banner),
@@ -1322,6 +1405,7 @@ PROBES: List[Probe] = [
     Probe("mssql-prelogin", None, (1433,), match_banner, handler=_handle_mssql),
     Probe("ldap-rootdse", None, (389,), match_banner, handler=_handle_ldap),
     Probe("oracle-tns", None, (1521,), match_banner, handler=_handle_oracle),
+    Probe("dns-version", None, (53,), match_banner, handler=_handle_dns_tcp),
 ]
 
 _PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}

@@ -398,6 +398,33 @@ def tns_server(packet_type: int, data: bytes):
     return h
 
 
+# ------------------------
+# DNS over TCP
+# ------------------------
+
+def dns_tcp_reply(query: bytes, rcode: int, txt: Optional[bytes], qid: Optional[int] = None) -> bytes:
+    """Answer a CHAOS TXT query (query without its 2-byte length prefix)."""
+    rid = struct.unpack(">H", query[:2])[0] if qid is None else qid
+    question = query[12:]
+    msg = struct.pack(">HHHHHH", rid, 0x8400 | rcode, 1, 1 if txt is not None else 0, 0, 0) + question
+    if txt is not None:
+        rdata = bytes([len(txt)]) + txt
+        msg += b"\xc0\x0c" + struct.pack(">HHIH", 16, 3, 0, len(rdata)) + rdata
+    return struct.pack(">H", len(msg)) + msg
+
+
+def dns_tcp_server(rcode: int, txt: Optional[bytes], qid: Optional[int] = None):
+    def h(sock, srv):
+        req = sock.recv(4096)
+        if len(req) < 14:
+            return
+        h.requests.append(req)
+        sock.sendall(dns_tcp_reply(req[2:], rcode, txt, qid))
+        _drain(sock)
+    h.requests = []
+    return h
+
+
 def _drain(sock) -> None:
     try:
         while sock.recv(4096):
