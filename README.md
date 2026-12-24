@@ -6,7 +6,11 @@ Minimal, low-noise network service fingerprinting tool using conservative banner
 
 ## Features
 
-- Conservative banner grabbing (HTTP HEAD/GET fallback, SMTP EHLO, FTP newline, SSH banner capture, MySQL handshake parsing, Redis INFO, etc.)
+- Conservative banner grabbing (HTTP GET, SMTP EHLO, FTP newline, SSH banner capture, MySQL handshake parsing, Redis INFO, etc.)
+- Service detection from the response rather than the port number, so SSH on 2222 or HTTP on 8081 is still recognised
+- TLS is tried on unknown ports that stay silent, and the certificate subject, issuer, expiry and self-signed status are reported
+- RDP security negotiation (classic RDP, TLS, CredSSP or a negotiation failure) without sending any credentials
+- Optional `--deep` mode that tries every probe on ports that stay unidentified
 - Service fingerprinting with canonical product/version extraction
 - Preservation of packaging/revision tokens (e.g. `Debian-5+deb11u5`) in displayed versions
 - **Evidence-based TCP state model** — distinguishes `open`, `closed`, and `filtered` using the actual `connect()` errno, instead of lumping every non-open port into one bucket
@@ -59,7 +63,7 @@ Because of this, scanning the same target from two different vantage points and 
 
 ```
 usage: barescan.py target [-p PORTS] [--udp] [--udp-only] [-t TIMEOUT] [-T THREADS]
-                         [--fingerprint] [--banner] [--raw] [--retries N]
+                         [--fingerprint] [--banner] [--raw] [--retries N] [--deep]
                          [--open] [--json FILE] [--dns-domain DOMAIN]
 ```
 
@@ -72,6 +76,7 @@ Key flags:
 - `--fingerprint` — attempt fingerprint extraction (adds `fp_*` fields to JSON).
 - `--banner` — include banner text in JSON output. Required for the responsive / no-data distinction.
 - `--raw` — include raw banner bytes as base64 (only with `--banner`).
+- `--deep` — try every probe on ports that stay unidentified. Uses one extra connection per probe and turns probing on by itself.
 - `--open` — print only open ports to console.
 - `--json` — save full output to specified JSON file.
 - `--dns-domain` — override domain used for UDP/53 queries.
@@ -90,15 +95,40 @@ TCP open: 3, closed: 1, filtered: 1
 TCP responsive: 2, no-data: 1
 ```
 
+## How probing works
+
+Every open TCP port goes through the same steps, and the service is named from what the server sends back.
+
+1. Wait briefly on the open connection, because SSH, FTP, SMTP, POP3, IMAP, MySQL and VNC speak first.
+2. Send the probe registered for that port on the same connection. Unknown ports get an HTTP GET, since HTTP is the most common service on odd ports.
+3. If nothing at all came back, open a second connection and try TLS. When the handshake works the first two steps run again inside the TLS session, so HTTPS on 4443 is reported as HTTPS together with its certificate.
+4. With `--deep`, every remaining probe in the table is tried on its own connection until one matches.
+
+Known TLS ports (443, 8443, 993, 995) start with TLS directly and fall back to plain text if the handshake fails. In the default mode a port costs at most three connections. Probes never send credentials or try to log in, and RDP stops right after the TLS handshake.
+
+The probes live in one table (`PROBES` in `barescan.py`), so adding a service means adding one row with its payload, its usual ports and a matcher for the reply.
+
+With `--banner` the JSON output has two more fields per TCP port. `probe` names the probe that got the answer (for example `null` for a banner sent on connect or `tls+http-get`), and `tls` holds the certificate subject, issuer, validity dates, self-signed flag and TLS version when a handshake happened. When the detected service differs from the port's usual name the `service` field follows the detection, so SSH on 2222 is reported as SSH while 8080 stays `HTTP-Alt`.
+
 ## Implementation notes & heuristics
 
-Protocol-specific probes are intentionally gentle (e.g. HEAD for HTTP, EHLO for SMTP, INFO for Redis).
+Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for SMTP, INFO for Redis).
 
 - MySQL/MariaDB: parses the binary handshake to extract proto marker and packaging tokens (`5.5.5-...-MariaDB`, `8.0.XX-YY`).
 - Debian/Ubuntu packaging tokens (`debNN`, `Ubuntu X.Y`) are extracted conservatively for OS guessing. Note that `Debian-N` in an OpenSSH banner is a *package revision*, not an OS release.
 - Banner collection uses latin-1 decoding to preserve byte values 1:1 (UTF-8 with `errors=ignore` silently corrupts binary handshakes).
 - TCP state is derived from the `connect()` errno, not from a single open/closed flag.
 - Telnet servers start with IAC option negotiation. BareScan reads that first burst without answering it, removes the IAC commands to find any text banner, and otherwise guesses the server from the set of options it offered. For example the Windows telnet service asks for AUTHENTICATION and NEW-ENVIRON, which Unix telnetd usually does not.
+
+## Testing
+
+The tests use only the standard library and start small fake servers on 127.0.0.1. Run them from the repository root.
+
+```bash
+python3 -m unittest discover -s tests -t . -v
+```
+
+TLS tests create a throwaway self-signed certificate with the `openssl` command at run time and are skipped if `openssl` is not installed.
 
 ## Security & Responsible Use
 
