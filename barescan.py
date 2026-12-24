@@ -1046,6 +1046,70 @@ def _handle_netbios_smb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return _smb_exchange(sock, ctx)
 
 
+# ------------------------
+# MSSQL (MS-TDS PRELOGIN)
+# ------------------------
+
+MSSQL_RELEASES = {11: "2012", 12: "2014", 13: "2016", 14: "2017", 15: "2019", 16: "2022"}
+_TDS_ENCRYPTION = {0: "off", 1: "on", 2: "not supported", 3: "required"}
+
+
+def _tds_prelogin_request() -> bytes:
+    """PRELOGIN with VERSION, ENCRYPTION (not supported), INSTOPT, THREADID and MARS."""
+    options = [(0x00, b"\x00" * 6), (0x01, b"\x02"), (0x02, b"\x00"), (0x03, b"\x00" * 4), (0x04, b"\x00")]
+    offset = 5 * len(options) + 1
+    table, data = b"", b""
+    for token, value in options:
+        table += bytes([token]) + struct.pack(">HH", offset + len(data), len(value))
+        data += value
+    payload = table + b"\xff" + data
+    return struct.pack(">BBHHBB", 0x12, 0x01, 8 + len(payload), 0, 0, 0) + payload
+
+
+def _tds_len(buf: bytes) -> Optional[int]:
+    return int.from_bytes(buf[2:4], "big") if len(buf) >= 4 else None
+
+
+def _parse_tds_prelogin(data: bytes) -> ProbeResult:
+    """Server version and encryption setting from a PRELOGIN response (packet type 0x04)."""
+    if len(data) < 9 or data[0] != 0x04:
+        return ProbeResult(text=_preview(data), raw=data)
+    payload = data[8:]
+    opts: Dict[int, bytes] = {}
+    i = 0
+    while i < len(payload) and payload[i] != 0xFF:
+        if i + 5 > len(payload):
+            break
+        token = payload[i]
+        off, length = struct.unpack(">HH", payload[i + 1:i + 5])
+        opts[token] = payload[off:off + length]
+        i += 5
+    version = ""
+    v = opts.get(0x00, b"")
+    if len(v) >= 4:
+        major, minor, build = v[0], v[1], int.from_bytes(v[2:4], "big")
+        version = f"{major}.{minor}.{build}"
+    text = "Microsoft SQL Server"
+    if version:
+        text += f" {version}"
+        year = MSSQL_RELEASES.get(int(version.split(".")[0]))
+        if year:
+            text += f" ({year})"
+    enc = opts.get(0x01, b"")
+    if enc:
+        text += f" encryption={_TDS_ENCRYPTION.get(enc[0], hex(enc[0]))}"
+    return ProbeResult(service="MSSQL", text=text, raw=data,
+                       fp={"fp_service": "MSSQL", "fp_product": "Microsoft SQL Server", "fp_version": version})
+
+
+def _handle_mssql(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(_tds_prelogin_request())
+    except OSError:
+        return ProbeResult()
+    return _parse_tds_prelogin(_recv_frame(sock, max(0.5, ctx.timeout), _tds_len))
+
+
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
     Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443), match_banner),
@@ -1061,6 +1125,7 @@ PROBES: List[Probe] = [
     Probe("mysql-wait", None, (3306,), match_banner, handler=_handle_mysql),
     Probe("smb-negotiate", None, (445,), match_banner, handler=_handle_smb),
     Probe("netbios-smb", None, (139,), match_banner, handler=_handle_netbios_smb),
+    Probe("mssql-prelogin", None, (1433,), match_banner, handler=_handle_mssql),
 ]
 
 _PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}

@@ -303,6 +303,33 @@ def smb_server(reply: bytes, netbios: Optional[bytes] = None):
     return h
 
 
+# ------------------------
+# MSSQL (TDS)
+# ------------------------
+
+def tds_prelogin_response(major: int, minor: int, build: int, encryption: int = 0) -> bytes:
+    """TDS PRELOGIN response (MS-TDS 2.2.6.5): option table, then VERSION and ENCRYPTION data."""
+    version = struct.pack(">BBHH", major, minor, build, 0)
+    enc = bytes([encryption])
+    table_len = 5 * 2 + 1
+    table = (b"\x00" + struct.pack(">HH", table_len, len(version))
+             + b"\x01" + struct.pack(">HH", table_len + len(version), 1) + b"\xff")
+    payload = table + version + enc
+    return struct.pack(">BBHHBB", 0x04, 0x01, 8 + len(payload), 0, 1, 0) + payload
+
+
+def tds_server(reply: bytes):
+    def h(sock, srv):
+        req = sock.recv(4096)
+        if req[:1] != b"\x12":
+            return
+        h.requests.append(req)
+        sock.sendall(reply)
+        _drain(sock)
+    h.requests = []
+    return h
+
+
 def _drain(sock) -> None:
     try:
         while sock.recv(4096):
