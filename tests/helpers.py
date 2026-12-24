@@ -1,0 +1,241 @@
+"""
+Test helpers: local fake servers that imitate real services closely enough
+for the probes to recognise them. Everything listens on 127.0.0.1 only.
+"""
+
+import os
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import tempfile
+import threading
+from typing import Callable, Optional, Tuple
+
+import barescan
+
+_CERT_CACHE: Optional[Tuple[str, str]] = None
+_CERT_TRIED = False
+
+
+def make_test_cert() -> Optional[Tuple[str, str]]:
+    """Throwaway self-signed cert made with the openssl CLI. None if openssl is missing."""
+    global _CERT_CACHE, _CERT_TRIED
+    if _CERT_TRIED:
+        return _CERT_CACHE
+    _CERT_TRIED = True
+    if not shutil.which("openssl"):
+        return None
+    d = tempfile.mkdtemp(prefix="barescan-test-")
+    cert, key = os.path.join(d, "cert.pem"), os.path.join(d, "key.pem")
+    try:
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", key, "-out", cert, "-days", "2",
+             "-subj", "/CN=lab-router.local/O=Test Lab/C=TR"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    _CERT_CACHE = (cert, key)
+    return _CERT_CACHE
+
+
+HAVE_TLS = make_test_cert() is not None
+
+
+class FakeServer:
+    """
+    Context manager running `handler(sock, server)` for every accepted
+    connection in a daemon thread. With tls=True the socket is wrapped
+    server-side before the handler sees it.
+    """
+
+    def __init__(self, handler: Callable[[socket.socket, "FakeServer"], None], tls: bool = False):
+        self.handler = handler
+        self.tls = tls
+        self.connections = 0
+        self._lock = threading.Lock()
+        self._ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._ls.bind(("127.0.0.1", 0))
+        self._ls.listen(32)
+        self.port = self._ls.getsockname()[1]
+        self._ctx: Optional[ssl.SSLContext] = None
+        pair = make_test_cert()
+        if pair:
+            self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self._ctx.load_cert_chain(*pair)
+        self._closed = False
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def wrap_tls(self, sock: socket.socket) -> ssl.SSLSocket:
+        if self._ctx is None:
+            raise RuntimeError("no test certificate (openssl missing)")
+        return self._ctx.wrap_socket(sock, server_side=True)
+
+    def stop_listening(self) -> None:
+        self._closed = True
+        try:
+            self._ls.close()
+        except OSError:
+            pass
+
+    def _loop(self) -> None:
+        while not self._closed:
+            try:
+                c, _ = self._ls.accept()
+            except OSError:
+                return
+            with self._lock:
+                self.connections += 1
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    def _serve(self, c: socket.socket) -> None:
+        try:
+            c.settimeout(10)
+            if self.tls:
+                c = self.wrap_tls(c)
+            self.handler(c, self)
+        except Exception:
+            pass
+        finally:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+    def __enter__(self) -> "FakeServer":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop_listening()
+
+
+# ------------------------
+# Canned handlers
+# ------------------------
+
+def banner(data: bytes):
+    """Speak first, then read until the client goes away."""
+    def h(sock, srv):
+        sock.sendall(data)
+        _drain(sock)
+    return h
+
+
+def reply_after(expect_prefix: bytes, data: bytes):
+    """Wait for the client, reply only if its bytes start with expect_prefix."""
+    def h(sock, srv):
+        got = sock.recv(4096)
+        if got.startswith(expect_prefix):
+            sock.sendall(data)
+        _drain(sock)
+    return h
+
+
+def silent(sock, srv):
+    """Accept and never send anything."""
+    _drain(sock)
+
+
+def close_now(sock, srv):
+    """Close right after accept (the FakeServer closes the socket on return)."""
+    return
+
+
+def endless(sock, srv):
+    """Stream bytes forever, like chargen or a tarpit."""
+    chunk = b"x" * 4096
+    while True:
+        sock.sendall(chunk)
+
+
+def stop_after_first(sock, srv):
+    """Silent, and refuses any further connection."""
+    srv.stop_listening()
+    _drain(sock)
+
+
+_X224_CC = b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00"
+
+
+def rdp(selected: Optional[int] = None, failure: Optional[int] = None, legacy: bool = False):
+    """X.224 Connection Confirm, then TLS when a TLS-based protocol was selected."""
+    def h(sock, srv):
+        req = sock.recv(64)
+        if not req.startswith(b"\x03\x00"):
+            return
+        if legacy:
+            sock.sendall(b"\x03\x00\x00\x0b\x06\xd0\x00\x00\x12\x34\x00")
+            return
+        if failure is not None:
+            sock.sendall(_X224_CC + b"\x03\x00\x08\x00" + struct.pack("<I", failure))
+            return
+        sock.sendall(_X224_CC + b"\x02\x1f\x08\x00" + struct.pack("<I", selected or 0))
+        if selected:
+            t = srv.wrap_tls(sock)
+            try:
+                _drain(t)
+            finally:
+                t.close()
+    return h
+
+
+def mysql_greeting(version: bytes = b"8.0.36") -> bytes:
+    """A protocol 10 handshake packet as a MySQL server sends on connect."""
+    payload = (
+        b"\x0a" + version + b"\x00"
+        + struct.pack("<I", 42)          # thread id
+        + b"abcdefgh" + b"\x00"          # auth data part 1 + filler
+        + b"\xff\xf7"                    # capability flags (lower)
+        + b"\x21"                        # charset
+        + b"\x02\x00"                    # status
+        + b"\xff\xdf"                    # capability flags (upper)
+        + b"\x15"                        # auth data length
+        + b"\x00" * 10                   # reserved
+        + b"ijklmnopqrst\x00"            # auth data part 2
+        + b"mysql_native_password\x00"
+    )
+    return struct.pack("<I", len(payload))[:3] + b"\x00" + payload
+
+
+def mysql_handshake(sock, srv):
+    sock.sendall(mysql_greeting())
+    _drain(sock)
+
+
+def postgres_ssl(answer: bytes):
+    """Answer a PostgreSQL SSLRequest with b'S' or b'N'."""
+    def h(sock, srv):
+        req = sock.recv(8)
+        if req == b"\x00\x00\x00\x08\x04\xd2\x16\x2f":
+            sock.sendall(answer)
+        _drain(sock)
+    return h
+
+
+def _drain(sock) -> None:
+    try:
+        while sock.recv(4096):
+            pass
+    except Exception:
+        pass
+
+
+# ------------------------
+# Probe callers
+# ------------------------
+
+def connect(srv: FakeServer, timeout: float = 2.0) -> socket.socket:
+    return socket.create_connection(("127.0.0.1", srv.port), timeout)
+
+
+def probe_old(logical_port: int, srv: FakeServer, timeout: float = 1.0) -> Tuple[str, bytes]:
+    """Run tcp_probe_banner as if the server listened on logical_port."""
+    s = connect(srv, timeout)
+    try:
+        return barescan.tcp_probe_banner("127.0.0.1", logical_port, timeout, None, existing_sock=s)
+    finally:
+        s.close()
