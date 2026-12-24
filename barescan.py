@@ -2383,7 +2383,9 @@ def format_line(rec: Dict[str, Any], show_preview: bool = False, preview_text: s
         display_state = "OPEN/NO-DATA"
     service_part = f"({svc}" + (f" / {proto_ver}" if proto_ver else "") + ")"
     base = f"[{display_state:15}] {proto:3} {port:5d} {service_part}"
-    if rec.get("fp_product"):
+    if rec.get("probe_summary"):
+        base += f"  / {_sanitize_console(rec.get('probe_summary'))}"
+    elif rec.get("fp_product"):
         ver = rec.get("fp_version", "")
         prod_str = rec.get("fp_product")
         base += f"  / {prod_str}" + (f" {ver}" if ver else "")
@@ -2497,6 +2499,8 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
                             r["tls"] = res.tls
                         if res.fp:
                             r["_probe_fp"] = res.fp
+                            # decoded binary reply: keep the readable summary (signing, encryption, domain ...)
+                            r["probe_summary"] = res.text
                         if res.raw:
                             r["_raw_banner"] = res.raw
                             r["responsive"] = True   # we got real bytes, so there is an application layer
