@@ -1387,6 +1387,63 @@ def _handle_dns_tcp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return _parse_dns_version_reply(_recv_frame(sock, max(0.5, ctx.timeout), _dns_tcp_len))
 
 
+# ------------------------
+# NFS: ONC RPC NULL call (RFC 5531)
+# ------------------------
+
+_RPC_XID = 0x42530001
+_NFS_PROGRAM = 100003
+
+
+def _rpc_null_call() -> bytes:
+    """NULL procedure of NFS v3 with AUTH_NULL. It does nothing on the server."""
+    body = struct.pack(">IIIIII", _RPC_XID, 0, 2, _NFS_PROGRAM, 3, 0) + b"\x00" * 16
+    return struct.pack(">I", 0x80000000 | len(body)) + body
+
+
+def _rpc_len(buf: bytes) -> Optional[int]:
+    return 4 + (int.from_bytes(buf[:4], "big") & 0x7FFFFFFF) if len(buf) >= 4 else None
+
+
+def _parse_rpc_reply(data: bytes) -> ProbeResult:
+    body = data[4:]
+    if len(body) < 12:
+        return ProbeResult(text=_preview(data), raw=data)
+    xid, mtype, reply_stat = struct.unpack(">III", body[:12])
+    if xid != _RPC_XID or mtype != 1:
+        return ProbeResult(text=_preview(data), raw=data)
+    if reply_stat != 0:
+        return ProbeResult(service="RPC", text="RPC (call denied)", raw=data)
+    if len(body) < 24:
+        return ProbeResult(service="RPC", text="RPC", raw=data)
+    verf_len = struct.unpack(">I", body[16:20])[0]
+    pos = 20 + ((verf_len + 3) & ~3)
+    if len(body) < pos + 4:
+        return ProbeResult(service="RPC", text="RPC", raw=data)
+    accept_stat = struct.unpack(">I", body[pos:pos + 4])[0]
+    if accept_stat == 0:
+        return ProbeResult(service="NFS", text="NFS (RPC accepted, v3)", raw=data,
+                           fp={"fp_service": "NFS 3", "fp_product": "NFS", "fp_version": "3"})
+    if accept_stat == 2:
+        text = "NFS (v3 not supported)"
+        if len(body) >= pos + 12:
+            low, high = struct.unpack(">II", body[pos + 4:pos + 12])
+            text = f"NFS (v3 not supported, versions {low}-{high})"
+        return ProbeResult(service="NFS", text=text, raw=data,
+                           fp={"fp_service": "NFS", "fp_product": "NFS", "fp_version": ""})
+    if accept_stat == 1:
+        return ProbeResult(service="RPC", text="RPC (NFS not registered)", raw=data)
+    return ProbeResult(service="RPC", text="RPC", raw=data)
+
+
+def _handle_nfs(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(_rpc_null_call())
+    except OSError:
+        return ProbeResult()
+    return _parse_rpc_reply(_recv_frame(sock, max(0.5, ctx.timeout), _rpc_len))
+
+
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
     Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443), match_banner),
@@ -1406,6 +1463,7 @@ PROBES: List[Probe] = [
     Probe("ldap-rootdse", None, (389,), match_banner, handler=_handle_ldap),
     Probe("oracle-tns", None, (1521,), match_banner, handler=_handle_oracle),
     Probe("dns-version", None, (53,), match_banner, handler=_handle_dns_tcp),
+    Probe("nfs-null", None, (2049,), match_banner, handler=_handle_nfs),
 ]
 
 _PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}

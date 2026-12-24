@@ -425,6 +425,31 @@ def dns_tcp_server(rcode: int, txt: Optional[bytes], qid: Optional[int] = None):
     return h
 
 
+# ------------------------
+# ONC RPC / NFS
+# ------------------------
+
+def rpc_reply(xid: int, accept_stat: int, mismatch: Optional[Tuple[int, int]] = None) -> bytes:
+    """Accepted RPC reply (RFC 5531) with a TCP record mark."""
+    body = struct.pack(">IIIIII", xid, 1, 0, 0, 0, accept_stat)
+    if accept_stat == 2 and mismatch:
+        body += struct.pack(">II", *mismatch)
+    return struct.pack(">I", 0x80000000 | len(body)) + body
+
+
+def rpc_server(accept_stat: int, mismatch: Optional[Tuple[int, int]] = None, xid: Optional[int] = None):
+    def h(sock, srv):
+        req = sock.recv(4096)
+        if len(req) < 12 or not req[0] & 0x80:
+            return
+        h.requests.append(req)
+        rx = struct.unpack(">I", req[4:8])[0] if xid is None else xid
+        sock.sendall(rpc_reply(rx, accept_stat, mismatch))
+        _drain(sock)
+    h.requests = []
+    return h
+
+
 def _drain(sock) -> None:
     try:
         while sock.recv(4096):
