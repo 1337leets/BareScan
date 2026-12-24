@@ -330,6 +330,49 @@ def tds_server(reply: bytes):
     return h
 
 
+# ------------------------
+# LDAP (BER)
+# ------------------------
+
+def ber(tag: int, value: bytes) -> bytes:
+    n = len(value)
+    if n < 0x80:
+        return bytes([tag, n]) + value
+    lb = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(lb)]) + lb + value
+
+
+def ldap_rootdse_reply(attrs, result_code: int = 0, msg_id: int = 1) -> bytes:
+    """SearchResultEntry for the root DSE (unless attrs is None), then SearchResultDone."""
+    out = b""
+    mid = ber(0x02, bytes([msg_id]))
+    if attrs is not None:
+        attr_list = b"".join(
+            ber(0x30, ber(0x04, k.encode()) + ber(0x31, b"".join(ber(0x04, v.encode()) for v in vals)))
+            for k, vals in attrs.items())
+        out += ber(0x30, mid + ber(0x64, ber(0x04, b"") + ber(0x30, attr_list)))
+    out += ber(0x30, mid + ber(0x65, ber(0x0A, bytes([result_code])) + ber(0x04, b"") + ber(0x04, b"")))
+    return out
+
+
+def ldap_rootdse_server(attrs, result_code: int = 0):
+    """Answers a SearchRequest with the root DSE. Whatever the client sends next lands in h.after."""
+    def h(sock, srv):
+        req = sock.recv(4096)
+        if req[:1] != b"\x30" or b"\x63" not in req[:8]:
+            return
+        h.requests.append(req)
+        sock.sendall(ldap_rootdse_reply(attrs, result_code))
+        sock.settimeout(1.0)
+        try:
+            h.after.append(sock.recv(4096))
+        except OSError:
+            h.after.append(b"")
+    h.requests = []
+    h.after = []
+    return h
+
+
 def _drain(sock) -> None:
     try:
         while sock.recv(4096):

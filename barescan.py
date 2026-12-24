@@ -1110,6 +1110,143 @@ def _handle_mssql(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return _parse_tds_prelogin(_recv_frame(sock, max(0.5, ctx.timeout), _tds_len))
 
 
+# ------------------------
+# LDAP (RFC 4511): anonymous root DSE read
+# ------------------------
+
+def _ber(tag: int, value: bytes) -> bytes:
+    """Encode one BER TLV with a definite length."""
+    n = len(value)
+    if n < 0x80:
+        return bytes([tag, n]) + value
+    lb = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(lb)]) + lb + value
+
+
+_LDAP_ROOTDSE_ATTRS = ("defaultNamingContext", "dnsHostName", "vendorName", "vendorVersion",
+                       "domainControllerFunctionality", "supportedLDAPVersion")
+# UnbindRequest, message 2: ends the session politely after the read
+_LDAP_UNBIND = b"\x30\x05\x02\x01\x02\x42\x00"
+
+
+def _ldap_rootdse_request() -> bytes:
+    """SearchRequest: base "", scope base, filter (objectClass=*), no bind before it."""
+    attrs = _ber(0x30, b"".join(_ber(0x04, a.encode()) for a in _LDAP_ROOTDSE_ATTRS))
+    search = (_ber(0x04, b"") + _ber(0x0A, b"\x00") + _ber(0x0A, b"\x00")
+              + _ber(0x02, b"\x00") + _ber(0x02, b"\x00") + _ber(0x01, b"\x00")
+              + _ber(0x87, b"objectClass") + attrs)
+    return _ber(0x30, _ber(0x02, b"\x01") + _ber(0x63, search))
+
+
+def _ldap_messages(buf: bytes) -> List[Tuple[int, bytes]]:
+    """Split complete LDAPMessages into (protocolOp tag, protocolOp value)."""
+    out = []
+    pos = 0
+    while pos < len(buf):
+        try:
+            tag, s, e = _der_read(buf, pos)
+            if tag != 0x30:
+                break
+            _, _, id_end = _der_read(buf, s)             # messageID
+            op_tag, op_s, op_e = _der_read(buf, id_end)
+        except (IndexError, ValueError):
+            break
+        out.append((op_tag, buf[op_s:op_e]))
+        pos = e
+    return out
+
+
+def _ldap_done_len(buf: bytes) -> Optional[int]:
+    """Frame ends after SearchResultDone ([APPLICATION 5])."""
+    pos = 0
+    while pos < len(buf):
+        try:
+            tag, s, e = _der_read(buf, pos)
+            _, _, id_end = _der_read(buf, s)
+            op_tag = buf[id_end]
+        except (IndexError, ValueError):
+            return None
+        if op_tag == 0x65:
+            return e
+        pos = e
+    return None
+
+
+def _ldap_attrs(entry: bytes) -> Dict[str, List[str]]:
+    """Attributes of a SearchResultEntry value: objectName, then SEQUENCE OF (type, SET OF values)."""
+    attrs: Dict[str, List[str]] = {}
+    _, _, pos = _der_read(entry, 0)                      # objectName
+    _, list_s, list_e = _der_read(entry, pos)
+    p = list_s
+    while p < list_e:
+        _, a_s, a_e = _der_read(entry, p)
+        p = a_e
+        _, t_s, t_e = _der_read(entry, a_s)
+        name = entry[t_s:t_e].decode("latin-1")
+        _, v_s, v_e = _der_read(entry, t_e)
+        vals, q = [], v_s
+        while q < v_e:
+            _, x_s, x_e = _der_read(entry, q)
+            vals.append(entry[x_s:x_e].decode("utf-8", errors="replace"))
+            q = x_e
+        attrs[name] = vals
+    return attrs
+
+
+def _dn_to_domain(dn: str) -> str:
+    parts = [p.split("=", 1)[1] for p in dn.split(",") if p.strip().lower().startswith("dc=")]
+    return ".".join(x.strip() for x in parts)
+
+
+def _parse_ldap_rootdse(data: bytes) -> ProbeResult:
+    msgs = _ldap_messages(data)
+    if not msgs or msgs[0][0] not in (0x64, 0x65):
+        return ProbeResult(text=_preview(data), raw=data)
+    attrs: Dict[str, List[str]] = {}
+    for op, value in msgs:
+        if op == 0x64:
+            try:
+                attrs = _ldap_attrs(value)
+            except (IndexError, ValueError):
+                attrs = {}
+            break
+    if not attrs:
+        return ProbeResult(service="LDAP", text="LDAP (rootDSE not readable)", raw=data,
+                           fp={"fp_service": "LDAP", "fp_product": "LDAP", "fp_version": ""})
+    first = lambda k: (attrs.get(k) or [""])[0]
+    domain = _dn_to_domain(first("defaultNamingContext"))
+    if "domainControllerFunctionality" in attrs:
+        product, version = "Active Directory", ""
+        text = "LDAP Active Directory"
+        if domain:
+            text += f" domain={domain}"
+        if first("dnsHostName"):
+            text += f" host={first('dnsHostName')}"
+    elif first("vendorName"):
+        product, version = first("vendorName"), first("vendorVersion")
+        text = f"LDAP {product}" + (f" {version}" if version else "")
+    else:
+        product, version = "LDAP", ""
+        text = f"LDAP domain={domain}" if domain else "LDAP"
+    return ProbeResult(service="LDAP", text=text, raw=data,
+                       fp={"fp_service": "LDAP", "fp_product": product, "fp_version": version})
+
+
+def _handle_ldap(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(_ldap_rootdse_request())
+    except OSError:
+        return ProbeResult()
+    data = _recv_frame(sock, max(0.5, ctx.timeout), _ldap_done_len)
+    res = _parse_ldap_rootdse(data)
+    if res.service:
+        try:
+            sock.sendall(_LDAP_UNBIND)
+        except OSError:
+            pass
+    return res
+
+
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
     Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443), match_banner),
@@ -1126,14 +1263,16 @@ PROBES: List[Probe] = [
     Probe("smb-negotiate", None, (445,), match_banner, handler=_handle_smb),
     Probe("netbios-smb", None, (139,), match_banner, handler=_handle_netbios_smb),
     Probe("mssql-prelogin", None, (1433,), match_banner, handler=_handle_mssql),
+    Probe("ldap-rootdse", None, (389,), match_banner, handler=_handle_ldap),
 ]
 
 _PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}
 
 # TLS-first ports and the probe to run inside the TLS session
-TLS_PORTS: Dict[int, str] = {443: "http-get", 8443: "http-get", 993: "imap-capability", 995: "pop3-quit"}
+TLS_PORTS: Dict[int, str] = {443: "http-get", 8443: "http-get", 993: "imap-capability", 995: "pop3-quit",
+                             636: "ldap-rootdse"}
 
-_TLS_NAMES = {"HTTP": "HTTPS", "IMAP": "IMAPS", "POP3": "POP3S", "SMTP": "SMTPS"}
+_TLS_NAMES = {"HTTP": "HTTPS", "IMAP": "IMAPS", "POP3": "POP3S", "SMTP": "SMTPS", "LDAP": "LDAPS"}
 
 
 def tls_service_name(inner: str) -> str:
@@ -1231,7 +1370,19 @@ def _tls_session(sock: socket.socket, ctx: ProbeCtx, inner: Probe, res: ProbeRes
         raw = _recv_select_wait(ss, min(ctx.timeout, 0.5))
     except (OSError, ValueError):
         raw = b""
-    if not raw:
+    if not raw and inner.handler is not None:
+        # binary protocols (LDAP inside LDAPS ...) run their own exchange
+        try:
+            r = inner.handler(ss, ctx)
+        except (OSError, ValueError):
+            r = ProbeResult()
+        if r.service:
+            res.raw, res.text, res.fp = r.raw, r.text, r.fp
+            res.service, res.probe = tls_service_name(r.service), f"tls+{inner.name}"
+            return True
+        raw = r.raw
+        name = inner.name
+    elif not raw:
         raw = _exchange(ss, inner, ctx, max(0.5, ctx.timeout))
         name = inner.name
     if raw:
