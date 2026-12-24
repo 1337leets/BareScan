@@ -248,6 +248,61 @@ def tls_or_plain(plain_reply: bytes):
     return h
 
 
+# ------------------------
+# SMB
+# ------------------------
+
+def _nbss(payload: bytes) -> bytes:
+    return b"\x00" + len(payload).to_bytes(3, "big") + payload
+
+
+def smb2_negotiate_response(dialect: int, signing_required: bool) -> bytes:
+    """NBSS-framed SMB2 NEGOTIATE response as a server sends it (MS-SMB2 2.2.4)."""
+    header = (b"\xfeSMB" + struct.pack("<HHIHHIIQII", 64, 0, 0, 0, 1, 1, 0, 0, 0, 0)
+              + struct.pack("<Q", 0) + b"\x00" * 16)
+    assert len(header) == 64
+    sec_mode = 0x01 | (0x02 if signing_required else 0)
+    body = (struct.pack("<HHHH", 65, sec_mode, dialect, 0) + b"G" * 16
+            + struct.pack("<IIII", 0x7F, 8388608, 8388608, 8388608)
+            + struct.pack("<QQ", 0, 0) + struct.pack("<HHI", 128, 0, 0))
+    return _nbss(header + body)
+
+
+def smb1_response() -> bytes:
+    """An SMB1 negotiate response header, as from a server that only speaks SMB1."""
+    return _nbss(b"\xffSMB\x72" + b"\x00" * 27 + b"\x11\x00\x00")
+
+
+def smb_server(reply: bytes, netbios: Optional[bytes] = None):
+    """
+    SMB server. With netbios set, a 0x81 session request is answered with those
+    bytes first. Bytes the client sends after a negative answer land in h.after.
+    """
+    def h(sock, srv):
+        if netbios is not None:
+            req = sock.recv(4096)
+            if not req.startswith(b"\x81"):
+                return
+            sock.sendall(netbios)
+            if not netbios.startswith(b"\x82"):
+                sock.settimeout(1.0)
+                try:
+                    extra = sock.recv(4096)
+                except OSError:
+                    extra = b""
+                h.after.append(extra)
+                return
+        req = sock.recv(4096)
+        if len(req) < 8 or req[4:8] != b"\xfeSMB":
+            return
+        h.requests.append(req)
+        sock.sendall(reply)
+        _drain(sock)
+    h.after = []
+    h.requests = []
+    return h
+
+
 def _drain(sock) -> None:
     try:
         while sock.recv(4096):

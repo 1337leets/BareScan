@@ -28,6 +28,7 @@ import concurrent.futures
 import errno
 import json
 import math
+import os
 import re
 import select
 import socket
@@ -953,6 +954,98 @@ def _handle_rdp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return res
 
 
+# ------------------------
+# SMB (MS-SMB2) and NetBIOS session service
+# ------------------------
+
+_SMB2_DIALECTS = {0x0202: "2.0.2", 0x0210: "2.1", 0x0300: "3.0", 0x0302: "3.0.2", 0x0311: "3.1.1"}
+
+
+def _nbss_len(buf: bytes) -> Optional[int]:
+    """Total size of a NetBIOS session frame: 4-byte header with a 17-bit length."""
+    if len(buf) < 4:
+        return None
+    return 4 + (((buf[1] & 0x01) << 16) | (buf[2] << 8) | buf[3])
+
+
+def _smb2_negotiate_request() -> bytes:
+    """
+    SMB2 NEGOTIATE offering 2.0.2 to 3.1.1. Dialect 3.1.1 requires a pre-auth
+    integrity context, so one (SHA-512, random salt) is appended. No session
+    setup ever follows, so nothing is authenticated.
+    """
+    header = (b"\xfeSMB" + struct.pack("<HHIHHIIQII", 64, 0, 0, 0, 1, 0, 0, 0, 0xFEFF, 0)
+              + struct.pack("<Q", 0) + b"\x00" * 16)
+    dialects = list(_SMB2_DIALECTS)
+    ctx_offset = 64 + 36 + 2 * len(dialects)
+    pad = (-ctx_offset) % 8
+    ctx_offset += pad
+    body = struct.pack("<HHHHI", 36, len(dialects), 0x01, 0, 0) + os.urandom(16)
+    body += struct.pack("<IHH", ctx_offset, 1, 0)
+    body += b"".join(struct.pack("<H", d) for d in dialects) + b"\x00" * pad
+    salt = os.urandom(32)
+    data = struct.pack("<HHH", 1, len(salt), 0x0001) + salt
+    context = struct.pack("<HHI", 0x0001, len(data), 0) + data
+    msg = header + body + context
+    return b"\x00" + len(msg).to_bytes(3, "big") + msg
+
+
+def _parse_smb_reply(data: bytes) -> ProbeResult:
+    """Read dialect and signing requirement from an NBSS-framed negotiate reply."""
+    smb = data[4:]
+    if smb.startswith(b"\xffSMB"):
+        return ProbeResult(service="SMB", text="SMB 1 only", raw=data,
+                           fp={"fp_service": "SMB 1", "fp_product": "SMB", "fp_version": "1"})
+    if not smb.startswith(b"\xfeSMB"):
+        return ProbeResult(text=_preview(data), raw=data)
+    body = smb[64:]
+    if len(body) < 6:
+        return ProbeResult(service="SMB", text="SMB", raw=data,
+                           fp={"fp_service": "SMB", "fp_product": "SMB", "fp_version": ""})
+    sec_mode, dialect = struct.unpack("<HH", body[2:6])
+    version = _SMB2_DIALECTS.get(dialect, f"0x{dialect:04x}")
+    signing = "required" if sec_mode & 0x02 else "optional"
+    return ProbeResult(service="SMB", text=f"SMB {version} signing={signing}", raw=data,
+                       fp={"fp_service": f"SMB {version}", "fp_product": "SMB", "fp_version": version})
+
+
+def _smb_exchange(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(_smb2_negotiate_request())
+    except OSError:
+        return ProbeResult()
+    return _parse_smb_reply(_recv_frame(sock, max(0.5, ctx.timeout), _nbss_len))
+
+
+def _handle_smb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    """Direct SMB over TCP (445)."""
+    return _smb_exchange(sock, ctx)
+
+
+def _nb_name(name: str, suffix: int) -> bytes:
+    """NetBIOS first-level encoding (RFC 1002): 16 bytes, each nibble as a letter."""
+    raw = name.upper().ljust(15)[:15].encode("ascii") + bytes([suffix])
+    enc = b"".join(bytes([0x41 + (c >> 4), 0x41 + (c & 0x0F)]) for c in raw)
+    return b"\x20" + enc + b"\x00"
+
+
+def _handle_netbios_smb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    """SMB over the NetBIOS session service (139): session request first, then negotiate."""
+    payload = _nb_name("*SMBSERVER", 0x20) + _nb_name("BARESCAN", 0x00)
+    try:
+        sock.sendall(b"\x81\x00" + struct.pack(">H", len(payload)) + payload)
+    except OSError:
+        return ProbeResult()
+    reply = _recv_frame(sock, max(0.5, ctx.timeout), _nbss_len)
+    if not reply:
+        return ProbeResult()
+    if reply[0] == 0x83:
+        return ProbeResult(service="NetBIOS-SSN", text="NetBIOS session refused", raw=reply)
+    if reply[0] != 0x82:
+        return ProbeResult(text=_preview(reply), raw=reply)
+    return _smb_exchange(sock, ctx)
+
+
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
     Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443), match_banner),
@@ -966,6 +1059,8 @@ PROBES: List[Probe] = [
     Probe("postgres-ssl", None, (5432,), _match_postgres, rare=True, handler=_handle_postgres),
     Probe("rdp-x224", None, (3389,), match_banner, rare=True, handler=_handle_rdp),
     Probe("mysql-wait", None, (3306,), match_banner, handler=_handle_mysql),
+    Probe("smb-negotiate", None, (445,), match_banner, handler=_handle_smb),
+    Probe("netbios-smb", None, (139,), match_banner, handler=_handle_netbios_smb),
 ]
 
 _PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}
@@ -1162,6 +1257,8 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                 res.service, res.probe, res.text, res.raw = r.service, r.probe, r.text, r.raw
             if r.tls:
                 res.tls = r.tls
+            if r.fp and res.service == r.service:
+                res.fp = r.fp
         tls_hint = _hints_tls(res.raw)
         if res.service and not tls_hint:
             return res
@@ -1194,8 +1291,7 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                     continue
                 if r.service:
                     res.service, res.probe, res.text, res.raw = r.service, r.probe, r.text, r.raw
-                    if r.tls:
-                        res.tls = r.tls
+                    res.tls, res.fp = r.tls or res.tls, r.fp
                     return res
         return res
     finally:
