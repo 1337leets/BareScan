@@ -491,7 +491,7 @@ def _recv_select_wait(sock: socket.socket, timeout: float, bufsize: int = 8192) 
             continue
         except Exception:
             break
-    return out
+    return out[:MAX_BANNER_BYTES]
 
 
 # ------------------------
@@ -996,7 +996,7 @@ def run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
         if r.raw:
             if res.raw:
                 # banner plus the probe's reply, e.g. SMTP greeting then EHLO capabilities
-                res.raw += r.raw
+                res.raw = (res.raw + r.raw)[:MAX_BANNER_BYTES]
                 res.text = _preview(res.raw)
                 if not res.service:
                     res.service, res.probe = r.service, r.probe
