@@ -2474,6 +2474,140 @@ def _merge_service_name(port_name: str, detected: str) -> str:
     return detected
 
 
+# ------------------------
+# Adaptive concurrency (AIMD) for the connect phase
+# ------------------------
+
+AIMD_START = 16
+AIMD_FLOOR = 4
+AIMD_SILENT_CAP = 64
+_AIMD_MIN_ROUND = 16
+_AIMD_TIMEOUT_MARGIN = 0.20
+_AIMD_REBASELINE_DROP = 0.10
+_AIMD_MIN_TIMEOUTS = 3
+_AIMD_MIN_RTT_ANSWERS = 5
+
+
+class AdaptiveLimiter:
+    """
+    Limits how many connect() calls are in flight. The window grows while the
+    target behaves as usual and halves when it stops doing so: more timeouts
+    than the target normally produces, slower answers, or local resource errors.
+    A target that never answers is treated as a firewall, not as congestion,
+    and is scanned at a moderate pace (AIMD_SILENT_CAP).
+    """
+
+    def __init__(self, ceiling: int, start: int = AIMD_START, floor: int = AIMD_FLOOR,
+                 adaptive: bool = True) -> None:
+        self.ceiling = max(1, int(ceiling))
+        self.adaptive = adaptive
+        self.start = min(start, self.ceiling) if adaptive else self.ceiling
+        self.floor = max(1, min(floor, self.ceiling))
+        self._window = self.start
+        self._in_flight = 0
+        self._cond = threading.Condition()
+        self._min_w = self._max_w = self._window
+        self._slowdowns = 0
+        self._slow_start = True
+        self._seen_answer = False
+        self._min_rtt: Optional[float] = None
+        self._baseline: Optional[float] = None
+        self._last_round_slowed = False
+        self._last_ratio: Optional[float] = None
+        self._new_round()
+
+    @property
+    def window(self) -> int:
+        return self._window
+
+    @property
+    def in_flight(self) -> int:
+        return self._in_flight
+
+    def acquire(self) -> None:
+        with self._cond:
+            while self._in_flight >= self._window:
+                self._cond.wait()
+            self._in_flight += 1
+
+    def release(self, outcome: str, rtt: float = 0.0) -> None:
+        """outcome is "answer", "timeout" or "local"; rtt is the connect duration in seconds."""
+        with self._cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            if self.adaptive:
+                self._record(outcome, rtt)
+            self._cond.notify_all()
+
+    def stats(self) -> Dict[str, Any]:
+        return {"adaptive": self.adaptive, "ceiling": self.ceiling, "start": self.start,
+                "min_window": self._min_w, "max_window": self._max_w, "slowdowns": self._slowdowns}
+
+    # -- internals, called with the lock held --
+
+    def _new_round(self) -> None:
+        self._round_len = max(self._window, _AIMD_MIN_ROUND)
+        self._n = 0
+        self._timeouts = 0
+        self._rtts: List[float] = []
+        self._slowed_this_round = False
+
+    def _set_window(self, w: int) -> None:
+        self._window = w
+        self._min_w = min(self._min_w, w)
+        self._max_w = max(self._max_w, w)
+
+    def _cap(self) -> int:
+        return self.ceiling if self._seen_answer else min(self.ceiling, AIMD_SILENT_CAP)
+
+    def _slow_down(self) -> None:
+        self._set_window(max(self.floor, self._window // 2))
+        self._slowdowns += 1
+        self._slow_start = False
+        self._slowed_this_round = True
+
+    def _record(self, outcome: str, rtt: float) -> None:
+        self._n += 1
+        if outcome == "timeout":
+            self._timeouts += 1
+        elif outcome == "local":
+            if not self._slowed_this_round:
+                self._slow_down()
+        else:
+            self._seen_answer = True
+            self._rtts.append(rtt)
+            if self._min_rtt is None or rtt < self._min_rtt:
+                self._min_rtt = rtt
+        if self._n >= self._round_len:
+            self._end_round()
+
+    def _end_round(self) -> None:
+        ratio = self._timeouts / self._n
+        ratio_sig = (self._baseline is not None and ratio > self._baseline + _AIMD_TIMEOUT_MARGIN
+                     and self._timeouts >= _AIMD_MIN_TIMEOUTS)
+        rtt_sig = False
+        if len(self._rtts) >= _AIMD_MIN_RTT_ANSWERS and self._min_rtt is not None:
+            median = sorted(self._rtts)[len(self._rtts) // 2]
+            rtt_sig = median > max(3 * self._min_rtt, self._min_rtt + 0.2)
+        if (ratio_sig and not rtt_sig and self._last_round_slowed and self._last_ratio is not None
+                and ratio > self._last_ratio - _AIMD_REBASELINE_DROP):
+            # Halving the load did not lower the timeout rate, so this is how the
+            # target behaves (e.g. a firewall dropping a port range), not congestion
+            self._baseline = ratio
+            ratio_sig = False
+        if not self._slowed_this_round:
+            if ratio_sig or rtt_sig:
+                self._slow_down()
+            elif self._slow_start:
+                self._set_window(min(self._cap(), self._window * 2))
+            else:
+                self._set_window(min(self._cap(), self._window + 1))
+        if self._baseline is None or ratio < self._baseline:
+            self._baseline = ratio
+        self._last_round_slowed = self._slowed_this_round
+        self._last_ratio = ratio
+        self._new_round()
+
+
 def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: bool, host_header: str,
                  deep: bool = False) -> Dict[str, Any]:
     r: Dict[str, Any] = {"proto": "tcp", "port": port, "service": COMMON_PORTS.get(port, ""), "state": "closed", "banner": ""}
