@@ -162,6 +162,19 @@ class RetryFiltered(unittest.TestCase):
         self.assertEqual(out[7000]["state"], "error")
         self.assertIs(out[7000]["retried"], True)
 
+    def test_interrupt_keeps_finished(self):
+        def result(port):
+            if port == 7001:
+                time.sleep(0.3)
+                raise KeyboardInterrupt
+            return {"proto": "tcp", "port": port, "state": "open", "banner": ""}
+        partial = {}
+        with mock.patch.object(barescan, "tcp_scan_one", Recorder(result=result)):
+            with self.assertRaises(KeyboardInterrupt):
+                barescan.retry_filtered("127.0.0.1", [7000, 7001], 1.0, False, "127.0.0.1", results=partial)
+        self.assertEqual(list(partial), [7000])
+        self.assertEqual(partial[7000]["note"], "recovered on retry")
+
     def test_empty(self):
         rec = Recorder()
         self.assertEqual(run(rec, []), {})

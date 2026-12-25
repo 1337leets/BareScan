@@ -2767,13 +2767,15 @@ def retry_timeout(timeout: float) -> float:
 
 
 def retry_filtered(ip: str, ports: List[int], timeout: float, need_banner: bool, host_header: str,
-                   deep: bool = False, tarpit: Optional["TarpitDetector"] = None) -> Dict[int, Dict[str, Any]]:
+                   deep: bool = False, tarpit: Optional["TarpitDetector"] = None,
+                   results: Optional[Dict[int, Dict[str, Any]]] = None) -> Dict[int, Dict[str, Any]]:
     """One more connect per port, a few at a time, with a longer timeout.
 
     Retried results feed neither the limiter nor the tarpit detector. A suspected tarpit still
-    keeps uncommon ports from being probed.
+    keeps uncommon ports from being probed. Results are filled into `results` as they finish, so
+    a caller that passes it keeps the finished ones when the user interrupts.
     """
-    out: Dict[int, Dict[str, Any]] = {}
+    out: Dict[int, Dict[str, Any]] = results if results is not None else {}
     if not ports:
         return out
     t = retry_timeout(timeout)
@@ -3014,6 +3016,101 @@ def udp_scan_one(ip: str, port: int, timeout: float, dns_query_for: Optional[str
 # ------------------------
 # Main
 # ------------------------
+def render_record(rec: Dict[str, Any], args: argparse.Namespace, clean_host: str,
+                  all_banner_texts: List[str]) -> str:
+    """Fill fingerprint and preview fields of a result and return its console line."""
+    # prepare banner_text for fingerprinting/preview
+    banner_text = rec.get("banner","") or ""
+    if not banner_text and rec.get("_raw_banner") is not None:
+        try:
+            banner_text = rec["_raw_banner"].decode("latin-1")
+        except Exception:
+            banner_text = repr(rec["_raw_banner"])
+
+    if banner_text:
+        all_banner_texts.append(banner_text)
+
+    # fingerprinting when requested
+    if args.fingerprint:
+        # a handler that decoded a binary reply already knows the answer
+        info = rec.pop("_probe_fp", None) or fingerprint_banner(
+            rec.get("port"), banner_text, rec.get("_raw_banner"),
+            service_hint=rec.get("service", ""))
+        if info:
+            rec["fp_service"] = info.get("fp_service","")
+            rec["fp_product"] = info.get("fp_product","")
+            rec["fp_version"] = info.get("fp_version","?")
+            mproto = None
+            if info.get("fp_service"):
+                mproto = re.search(r"([A-Za-z]+)\s*([0-9\.]+)", info.get("fp_service"))
+            if mproto:
+                rec["fp_protocol"] = mproto.group(1)
+                rec["fp_proto_version"] = mproto.group(2)
+            else:
+                rec["fp_protocol"] = ""
+                rec["fp_proto_version"] = ""
+            # also take fp_note if present (the HTTP no-Server branch)
+            if info.get("fp_note"):
+                rec["fp_note"] = info.get("fp_note")
+        else:
+            rec.setdefault("fp_service", "")
+            rec.setdefault("fp_product", "")
+            rec.setdefault("fp_version", "")
+            rec.setdefault("fp_protocol", "")
+            rec.setdefault("fp_proto_version", "")
+
+        # ISP transparent-proxy / aile filtresi tespiti:
+        # if the Location header of a 30x reply points to a host unrelated to the target,
+        # there is an interceptor at the edge.
+        note = rec.get("fp_note", "") or ""
+        m_redir = re.search(r"https?://([^/\s]+)", note)
+        if m_redir:
+            redir_host = m_redir.group(1).split(":")[0].lower()
+            tgt = (clean_host or "").lower()
+            # suspicious unless it is tgt itself or a subdomain of it
+            if tgt and redir_host != tgt \
+               and not redir_host.endswith("." + tgt) \
+               and not tgt.endswith("." + redir_host):
+                rec["isp_intercept_suspected"] = True
+                rec["isp_intercept_redirect"] = redir_host
+
+    # --- Build the console preview ---
+    # format_line uses fp_product directly if present, so
+    # console_preview only matters without fp_product (banner fallback).
+    console_preview = ""
+    show_preview_flag = False
+
+    # for UDP DNS/NTP the parser already made a readable summary, use it directly
+    if rec.get("proto") == "udp" and rec.get("port") in (53, 123) and rec.get("banner"):
+        console_preview = rec.get("banner", "")
+        show_preview_flag = True
+    elif not rec.get("fp_product") and args.banner:
+        # no fp_product, try to show something from the banner
+        if rec.get("port") == 3306:
+            # MySQL/MariaDB: binary handshake'ten okunabilir preview üret
+            raw_hs = rec.get("_raw_banner")
+            if raw_hs:
+                try:
+                    parsed = _parse_mysql_handshake_raw(raw_hs)
+                    if parsed:
+                        p   = parsed.get("proto")
+                        ver = parsed.get("version") or parsed.get("pack") or "?"
+                        prod = parsed.get("product") or "MySQL"
+                        console_preview = (
+                            f"MySQL / {p}  / {prod} {ver}" if p else f"{prod} {ver}"
+                        )
+                        show_preview_flag = True
+                except Exception:
+                    pass
+        if not console_preview:
+            console_preview = console_preview_from_banner(banner_text, rec.get("port"))
+            show_preview_flag = bool(console_preview)
+
+    # attach console preview for JSON
+    rec["_console_preview"] = console_preview
+    return format_line(rec, show_preview_flag, console_preview)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Ordered TCP/UDP scanner with fingerprint and banner options.")
     p.add_argument("target", help="domain or IP")
@@ -3031,6 +3128,8 @@ def main() -> None:
     p.add_argument("--deep", action="store_true", help="try every probe on ports that stay unidentified (more connections)")
     p.add_argument("--probe-all", action="store_true",
                    help="probe every open port even when a tarpit or SYN proxy is suspected (more connections)")
+    p.add_argument("--no-retry-filtered", action="store_true",
+                   help="do not retry filtered TCP ports once more at the end")
     p.add_argument("--open", action="store_true", help="print only open ports")
     p.add_argument("--json", help="write results to JSON file")
     p.add_argument("--dns-domain", default=None, help="custom domain used for UDP/53 queries (overrides using target if specified)")
@@ -3094,6 +3193,8 @@ def main() -> None:
     need_banner_flag = (args.banner or args.fingerprint or args.deep)
     tarpit = TarpitDetector(enabled=not args.probe_all) if need_banner_flag else None
     tarpit_warned = False
+    interrupted = False
+    retry_stats: Optional[Dict[str, Any]] = None
 
     future_to_key: Dict[Any, Tuple[str,int]] = {}
     all_banner_texts: List[str] = []
@@ -3130,107 +3231,47 @@ def main() -> None:
                     if args.open and rec.get("state") != "open":
                         continue
 
-                    # prepare banner_text for fingerprinting/preview
-                    banner_text = rec.get("banner","") or ""
-                    if not banner_text and rec.get("_raw_banner") is not None:
-                        try:
-                            banner_text = rec["_raw_banner"].decode("latin-1")
-                        except Exception:
-                            banner_text = repr(rec["_raw_banner"])
-
-                    if banner_text:
-                        all_banner_texts.append(banner_text)
-
-                    # fingerprinting when requested
-                    if args.fingerprint:
-                        # a handler that decoded a binary reply already knows the answer
-                        info = rec.pop("_probe_fp", None) or fingerprint_banner(
-                            rec.get("port"), banner_text, rec.get("_raw_banner"),
-                            service_hint=rec.get("service", ""))
-                        if info:
-                            rec["fp_service"] = info.get("fp_service","")
-                            rec["fp_product"] = info.get("fp_product","")
-                            rec["fp_version"] = info.get("fp_version","?")
-                            mproto = None
-                            if info.get("fp_service"):
-                                mproto = re.search(r"([A-Za-z]+)\s*([0-9\.]+)", info.get("fp_service"))
-                            if mproto:
-                                rec["fp_protocol"] = mproto.group(1)
-                                rec["fp_proto_version"] = mproto.group(2)
-                            else:
-                                rec["fp_protocol"] = ""
-                                rec["fp_proto_version"] = ""
-                            # also take fp_note if present (the HTTP no-Server branch)
-                            if info.get("fp_note"):
-                                rec["fp_note"] = info.get("fp_note")
-                        else:
-                            rec.setdefault("fp_service", "")
-                            rec.setdefault("fp_product", "")
-                            rec.setdefault("fp_version", "")
-                            rec.setdefault("fp_protocol", "")
-                            rec.setdefault("fp_proto_version", "")
-
-                        # ISP transparent-proxy / aile filtresi tespiti:
-                        # if the Location header of a 30x reply points to a host unrelated to the target,
-                        # there is an interceptor at the edge.
-                        note = rec.get("fp_note", "") or ""
-                        m_redir = re.search(r"https?://([^/\s]+)", note)
-                        if m_redir:
-                            redir_host = m_redir.group(1).split(":")[0].lower()
-                            tgt = (clean_host or "").lower()
-                            # suspicious unless it is tgt itself or a subdomain of it
-                            if tgt and redir_host != tgt \
-                               and not redir_host.endswith("." + tgt) \
-                               and not tgt.endswith("." + redir_host):
-                                rec["isp_intercept_suspected"] = True
-                                rec["isp_intercept_redirect"] = redir_host
-
-                    # --- Build the console preview ---
-                    # format_line uses fp_product directly if present, so
-                    # console_preview only matters without fp_product (banner fallback).
-                    console_preview = ""
-                    show_preview_flag = False
-
-                    # for UDP DNS/NTP the parser already made a readable summary, use it directly
-                    if rec.get("proto") == "udp" and rec.get("port") in (53, 123) and rec.get("banner"):
-                        console_preview = rec.get("banner", "")
-                        show_preview_flag = True
-                    elif not rec.get("fp_product") and args.banner:
-                        # no fp_product, try to show something from the banner
-                        if rec.get("port") == 3306:
-                            # MySQL/MariaDB: binary handshake'ten okunabilir preview üret
-                            raw_hs = rec.get("_raw_banner")
-                            if raw_hs:
-                                try:
-                                    parsed = _parse_mysql_handshake_raw(raw_hs)
-                                    if parsed:
-                                        p   = parsed.get("proto")
-                                        ver = parsed.get("version") or parsed.get("pack") or "?"
-                                        prod = parsed.get("product") or "MySQL"
-                                        console_preview = (
-                                            f"MySQL / {p}  / {prod} {ver}" if p else f"{prod} {ver}"
-                                        )
-                                        show_preview_flag = True
-                                except Exception:
-                                    pass
-                        if not console_preview:
-                            console_preview = console_preview_from_banner(banner_text, rec.get("port"))
-                            show_preview_flag = bool(console_preview)
-
-                    # attach console preview for JSON
-                    rec["_console_preview"] = console_preview
 
                     if tarpit is not None and tarpit.suspected and not tarpit_warned:
                         tarpit_warned = True
                         # probes already running when this was noticed still finish normally
                         print(f"[!] Tarpit suspected after {tarpit.stats()['after_probed_ports']} probed open ports, "
                               f"uncommon ports not probed yet will be skipped")
-                    print(format_line(rec, show_preview_flag, console_preview))
+                    print(render_record(rec, args, clean_host, all_banner_texts))
 
     except KeyboardInterrupt:
+        interrupted = True
         print("\n[!] Interrupted by user.")
     except Exception as e:
         print(f"[!] Runtime error: {e}")
+
+    # one slower try for filtered TCP ports, printed as its own block
+    if scan_tcp and not args.no_retry_filtered and not interrupted:
+        tcp_results = [results_map[k] for k in ordered_keys if k[0] == "tcp" and results_map[k] is not None]
+        retry_ports, common_only = pick_filtered_retry(tcp_results)
+        answered = 0
+        if retry_ports:
+            print("\n--- Retry of filtered ports ---")
+            retried: Dict[int, Dict[str, Any]] = {}
+            try:
+                retry_filtered(ip, retry_ports, args.timeout, need_banner_flag, host_header,
+                               args.deep, tarpit, results=retried)
+            except KeyboardInterrupt:
+                print("\n[!] Interrupted by user.")
+            for port in ports:
+                rec = retried.get(port)
+                if rec is None:
+                    continue
+                results_map[("tcp", port)] = rec
+                if rec.get("state") in ("filtered", "error"):
+                    continue
+                answered += 1
+                if args.open and rec.get("state") != "open":
+                    continue
+                print(render_record(rec, args, clean_host, all_banner_texts))
+            suffix = " (common ports only)" if common_only else ""
+            print(f"Retried {len(retry_ports)} filtered ports, {answered} answered{suffix}")
+        retry_stats = {"retried": len(retry_ports), "answered": answered, "common_only": common_only}
 
     end_time = time.time()
     finish_ts = datetime.now(timezone.utc).isoformat()
@@ -3333,6 +3374,8 @@ def main() -> None:
             out["concurrency"] = limiter.stats()
         if scan_tcp and tarpit is not None:
             out["tarpit"] = tarpit.stats()
+        if retry_stats is not None:
+            out["filtered_retry"] = retry_stats
         try:
             with open(args.json, "w", encoding="utf-8") as f:
                 json.dump(out, f, ensure_ascii=False, indent=2)
