@@ -11,6 +11,7 @@ Minimal, low-noise network service fingerprinting tool using conservative banner
 - TLS is tried on unknown ports that stay silent, and the certificate subject, issuer, expiry and self-signed status are reported
 - RDP security negotiation (classic RDP, TLS, CredSSP or a negotiation failure) without sending any credentials
 - Adaptive concurrency that slows down when the network or the target starts dropping connection attempts
+- Tarpit and SYN proxy detection that stops probing uncommon ports once almost every port looks open but stays silent
 - Optional `--deep` mode that tries every probe on ports that stay unidentified
 - SMB dialect and whether signing is required (445, and 139 through a NetBIOS session)
 - Microsoft SQL Server version, release year and encryption setting from the TDS pre-login reply
@@ -69,7 +70,7 @@ Because of this, scanning the same target from two different vantage points and 
 ## Usage & options (highlights)
 
 ```
-usage: barescan.py target [-p PORTS] [--udp] [--udp-only] [-t TIMEOUT] [-T THREADS] [--no-adaptive]
+usage: barescan.py target [-p PORTS] [--udp] [--udp-only] [-t TIMEOUT] [-T THREADS] [--no-adaptive] [--probe-all]
                          [--fingerprint] [--banner] [--raw] [--retries N] [--deep]
                          [--open] [--json FILE] [--dns-domain DOMAIN]
 ```
@@ -85,6 +86,7 @@ Key flags:
 - `--banner` — include banner text in JSON output. Required for the responsive / no-data distinction.
 - `--raw` — include raw banner bytes as base64 (only with `--banner`).
 - `--deep` — try every probe on ports that stay unidentified. Uses one extra connection per probe and turns probing on by itself.
+- `--probe-all` — keep probing every open port even when a tarpit or SYN proxy is suspected.
 - `--open` — print only open ports to console.
 - `--json` — save full output to specified JSON file.
 - `--dns-domain` — override domain used for UDP/53 queries.
@@ -108,6 +110,10 @@ TCP responsive: 2, no-data: 1
 BareScan does not open 200 connections at once from the start. It begins with 16 connection attempts in flight. Every attempt belongs to the round in which it was started, and a round is judged only after all of its attempts have finished, so quick answers and slow timeouts are counted together. A round is at least 16 attempts. Until the first slowdown the number of attempts in flight doubles after every normal round, and after that it grows by one per round. It is halved when the share of timed out attempts rises clearly above what the last rounds showed, or when the target answers much more slowly than it did before. Running out of local sockets halves it at once and the affected port is tried again. Rounds that were already running when the number was halved are not used to judge the new pace. It never drops below 4, or below `--threads` if that is smaller, and never exceeds `--threads`.
 
 A target that never answers at all is most likely behind a firewall that drops everything, so its timeouts are not read as congestion. Such a target is scanned with up to 64 attempts in flight. If halving does not bring the timeout share or the answer time down, BareScan treats the new level as the normal behaviour of the target or the path and grows again. Answer times are only taken from the target itself (an accepted connection or a reset), so a nearby router that rejects a few ports quickly does not set the reference. The point of all this is to put less load on slow or lossy links, such as a phone on mobile data or a VPN, and to avoid ports being reported as filtered only because the link was overloaded. The summary line `Concurrency: min A, max B, slowdowns C` and the `concurrency` key in the JSON output show what happened during a scan.
+
+## Tarpit and SYN proxy detection
+
+Some firewalls complete the TCP handshake on every port and then never send anything. To a connect scan every port then looks open, and probing each of them costs a few seconds and two or three connections while finding nothing. BareScan keeps count while it scans. Once at least 20 open ports have been probed without a single byte coming back, at least 80 percent of the probed open ports were silent, and at least 30 percent of all finished ports look open, it decides that a tarpit or SYN proxy is likely. From then on only the ports in `COMMON_PORTS` are still probed, so a real SSH or web server behind the proxy is still found, and every other open port is reported after a single connection with the note `probing skipped (tarpit suspected)`. The open share condition keeps hosts that simply have many quiet ports, such as Windows RPC endpoints, from being flagged. A warning is printed once when this happens, the summary shows how many ports were skipped, and the JSON output has a `tarpit` key. `--probe-all` turns this off.
 
 ## How probing works
 

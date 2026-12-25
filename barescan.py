@@ -2956,6 +2956,8 @@ def main() -> None:
     p.add_argument("--raw", action="store_true", help="include raw banner bytes (base64) in JSON output (use with --banner)")
     p.add_argument("--retries", type=int, default=1, help="connect retries")
     p.add_argument("--deep", action="store_true", help="try every probe on ports that stay unidentified (more connections)")
+    p.add_argument("--probe-all", action="store_true",
+                   help="probe every open port even when a tarpit or SYN proxy is suspected (more connections)")
     p.add_argument("--open", action="store_true", help="print only open ports")
     p.add_argument("--json", help="write results to JSON file")
     p.add_argument("--dns-domain", default=None, help="custom domain used for UDP/53 queries (overrides using target if specified)")
@@ -3017,6 +3019,8 @@ def main() -> None:
 
     # --deep only makes sense with probing, so it switches probing on by itself
     need_banner_flag = (args.banner or args.fingerprint or args.deep)
+    tarpit = TarpitDetector(enabled=not args.probe_all) if need_banner_flag else None
+    tarpit_warned = False
 
     future_to_key: Dict[Any, Tuple[str,int]] = {}
     all_banner_texts: List[str] = []
@@ -3028,7 +3032,7 @@ def main() -> None:
             for proto, port in ordered_keys:
                 if proto == "tcp":
                     fut = ex.submit(tcp_scan_one, ip, port, args.timeout, args.retries, need_banner_flag, host_header, args.deep,
-                                    limiter)
+                                    limiter, tarpit)
                 else:
                     fut = ex.submit(udp_scan_one, ip, port, args.timeout, domain_for_query, need_banner_flag)
                 future_to_key[fut] = (proto, port)
@@ -3143,6 +3147,10 @@ def main() -> None:
                     # attach console preview for JSON
                     rec["_console_preview"] = console_preview
 
+                    if tarpit is not None and tarpit.suspected and not tarpit_warned:
+                        tarpit_warned = True
+                        print(f"[!] Tarpit suspected after {tarpit.stats()['after_open_ports']} open ports, "
+                              f"probing only common ports from now on")
                     print(format_line(rec, show_preview_flag, console_preview))
 
     except KeyboardInterrupt:
@@ -3209,6 +3217,8 @@ def main() -> None:
             print(f"[!] Many no-data ports - upstream SYN-proxy or tarpit likely.")
     if intercept_flagged > 0:
         print(f"[!] ISP intercept suspected: {intercept_flagged} port(s) redirected off-target.")
+    if tarpit is not None and scan_tcp and tarpit.stats()["skipped"] > 0:
+        print(f"Tarpit: probing skipped on {tarpit.stats()['skipped']} open ports")
     if scan_tcp and not args.no_adaptive:
         st = limiter.stats()
         print(f"Concurrency: min {st['min_window']}, max {st['max_window']}, slowdowns {st['slowdowns']}")
@@ -3247,6 +3257,8 @@ def main() -> None:
         }
         if scan_tcp:
             out["concurrency"] = limiter.stats()
+        if scan_tcp and tarpit is not None:
+            out["tarpit"] = tarpit.stats()
         try:
             with open(args.json, "w", encoding="utf-8") as f:
                 json.dump(out, f, ensure_ascii=False, indent=2)
