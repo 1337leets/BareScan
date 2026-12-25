@@ -2486,6 +2486,25 @@ _AIMD_TIMEOUT_MARGIN = 0.20
 _AIMD_REBASELINE_DROP = 0.10
 _AIMD_MIN_TIMEOUTS = 3
 _AIMD_MIN_RTT_ANSWERS = 5
+_AIMD_HISTORY = 8
+
+
+def _median(values: List[float]) -> float:
+    v = sorted(values)
+    return v[len(v) // 2]
+
+
+class _Round:
+    __slots__ = ("size", "issued", "done", "timeouts", "rtts", "closed", "stale")
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+        self.issued = 0
+        self.done = 0
+        self.timeouts = 0
+        self.rtts: List[float] = []
+        self.closed = False     # no more connects are tagged with this round
+        self.stale = False      # issued before the last slowdown, so it says nothing about the new load
 
 
 class AdaptiveLimiter:
@@ -2493,6 +2512,11 @@ class AdaptiveLimiter:
     Limits how many connect() calls are in flight. The window grows while the
     target behaves as usual and halves when it stops doing so: more timeouts
     than the target normally produces, slower answers, or local resource errors.
+
+    Every connect is tagged with the round it was started in, and a round is
+    judged only when all of its connects have finished. Fast answers and slow
+    timeouts of the same round are therefore counted together, and rounds
+    started before a slowdown are not used to judge the slowed-down load.
     A target that never answers is treated as a firewall, not as congestion,
     and is scanned at a moderate pace (AIMD_SILENT_CAP).
     """
@@ -2510,11 +2534,14 @@ class AdaptiveLimiter:
         self._slowdowns = 0
         self._slow_start = True
         self._seen_answer = False
-        self._min_rtt: Optional[float] = None
-        self._baseline: Optional[float] = None
-        self._last_round_slowed = False
-        self._last_ratio: Optional[float] = None
-        self._new_round()
+        self._ratios: List[float] = []      # timeout ratios of recent normal rounds
+        self._rtt_medians: List[float] = [] # median answer RTT of recent normal rounds
+        self._after_cut = False
+        self._cut_ratio: Optional[float] = None
+        self._cut_rtt: Optional[float] = None
+        self._rounds: Dict[int, _Round] = {}
+        self._next_id = 0
+        self._issue_id = self._open_round()
 
     @property
     def window(self) -> int:
@@ -2524,18 +2551,33 @@ class AdaptiveLimiter:
     def in_flight(self) -> int:
         return self._in_flight
 
-    def acquire(self) -> None:
+    def acquire(self) -> int:
+        """Wait for a free slot. Returns a ticket to hand back to release()."""
         with self._cond:
             while self._in_flight >= self._window:
                 self._cond.wait()
             self._in_flight += 1
+            rid = self._issue_id
+            rnd = self._rounds[rid]
+            rnd.issued += 1
+            if rnd.issued >= rnd.size:
+                rnd.closed = True
+                self._issue_id = self._open_round()
+            return rid
 
-    def release(self, outcome: str, rtt: float = 0.0) -> None:
-        """outcome is "answer", "timeout" or "local"; rtt is the connect duration in seconds."""
+    def release(self, outcome: str, rtt: Optional[float] = None, ticket: Optional[int] = None) -> None:
+        """
+        outcome is "answer", "timeout" or "local". rtt is the connect duration in
+        seconds when the target itself answered (SYN-ACK or RST), otherwise None.
+        """
         with self._cond:
             self._in_flight = max(0, self._in_flight - 1)
             if self.adaptive:
-                self._record(outcome, rtt)
+                if ticket is None:
+                    # caller without a ticket: charge the oldest round still waiting for results
+                    ticket = next((rid for rid in sorted(self._rounds)
+                                   if self._rounds[rid].done < self._rounds[rid].issued), self._issue_id)
+                self._record(outcome, rtt, ticket)
             self._cond.notify_all()
 
     def stats(self) -> Dict[str, Any]:
@@ -2544,12 +2586,11 @@ class AdaptiveLimiter:
 
     # -- internals, called with the lock held --
 
-    def _new_round(self) -> None:
-        self._round_len = max(self._window, _AIMD_MIN_ROUND)
-        self._n = 0
-        self._timeouts = 0
-        self._rtts: List[float] = []
-        self._slowed_this_round = False
+    def _open_round(self) -> int:
+        rid = self._next_id
+        self._next_id += 1
+        self._rounds[rid] = _Round(max(self._window, _AIMD_MIN_ROUND))
+        return rid
 
     def _set_window(self, w: int) -> None:
         self._window = w
@@ -2559,53 +2600,70 @@ class AdaptiveLimiter:
     def _cap(self) -> int:
         return self.ceiling if self._seen_answer else min(self.ceiling, AIMD_SILENT_CAP)
 
-    def _slow_down(self) -> None:
+    def _slow_down(self, ratio: Optional[float], rtt: Optional[float]) -> None:
         self._set_window(max(self.floor, self._window // 2))
         self._slowdowns += 1
         self._slow_start = False
-        self._slowed_this_round = True
+        self._after_cut = True
+        self._cut_ratio, self._cut_rtt = ratio, rtt
+        # everything already started ran under the old load
+        for rnd in self._rounds.values():
+            rnd.stale = True
+            rnd.closed = True
+        self._issue_id = self._open_round()
 
-    def _record(self, outcome: str, rtt: float) -> None:
-        self._n += 1
+    def _record(self, outcome: str, rtt: Optional[float], rid: int) -> None:
+        rnd = self._rounds.get(rid)
+        if rnd is None:
+            return
+        rnd.done += 1
         if outcome == "timeout":
-            self._timeouts += 1
+            rnd.timeouts += 1
         elif outcome == "local":
-            if not self._slowed_this_round:
-                self._slow_down()
+            if not rnd.stale:
+                self._slow_down(None, None)
         else:
             self._seen_answer = True
-            self._rtts.append(rtt)
-            if self._min_rtt is None or rtt < self._min_rtt:
-                self._min_rtt = rtt
-        if self._n >= self._round_len:
-            self._end_round()
+            if rtt is not None:
+                rnd.rtts.append(rtt)
+        # judge finished rounds in the order they were started
+        while self._rounds:
+            first_id = min(self._rounds)
+            first = self._rounds[first_id]
+            if not first.closed or first.done < first.issued:
+                break
+            del self._rounds[first_id]
+            self._judge(first)
 
-    def _end_round(self) -> None:
-        ratio = self._timeouts / self._n
-        ratio_sig = (self._baseline is not None and ratio > self._baseline + _AIMD_TIMEOUT_MARGIN
-                     and self._timeouts >= _AIMD_MIN_TIMEOUTS)
-        rtt_sig = False
-        if len(self._rtts) >= _AIMD_MIN_RTT_ANSWERS and self._min_rtt is not None:
-            median = sorted(self._rtts)[len(self._rtts) // 2]
-            rtt_sig = median > max(3 * self._min_rtt, self._min_rtt + 0.2)
-        if (ratio_sig and not rtt_sig and self._last_round_slowed and self._last_ratio is not None
-                and ratio > self._last_ratio - _AIMD_REBASELINE_DROP):
-            # Halving the load did not lower the timeout rate, so this is how the
-            # target behaves (e.g. a firewall dropping a port range), not congestion
-            self._baseline = ratio
-            ratio_sig = False
-        if not self._slowed_this_round:
-            if ratio_sig or rtt_sig:
-                self._slow_down()
-            elif self._slow_start:
-                self._set_window(min(self._cap(), self._window * 2))
-            else:
-                self._set_window(min(self._cap(), self._window + 1))
-        if self._baseline is None or ratio < self._baseline:
-            self._baseline = ratio
-        self._last_round_slowed = self._slowed_this_round
-        self._last_ratio = ratio
-        self._new_round()
+    def _judge(self, rnd: _Round) -> None:
+        if rnd.stale or rnd.done == 0:
+            return
+        ratio = rnd.timeouts / rnd.done
+        rtt_med = _median(rnd.rtts) if len(rnd.rtts) >= _AIMD_MIN_RTT_ANSWERS else None
+        base = _median(self._ratios) if self._ratios else None
+        ratio_sig = (base is not None and ratio > base + _AIMD_TIMEOUT_MARGIN
+                     and rnd.timeouts >= _AIMD_MIN_TIMEOUTS)
+        ref = min(self._rtt_medians) if self._rtt_medians else None
+        rtt_sig = rtt_med is not None and ref is not None and rtt_med > max(3 * ref, ref + 0.2)
+        if self._after_cut:
+            # first round started after a slowdown: did halving the load help?
+            self._after_cut = False
+            if ratio_sig and (self._cut_ratio is None or ratio > self._cut_ratio - _AIMD_REBASELINE_DROP):
+                self._ratios = []       # no: this is how the target behaves (e.g. a firewall)
+                ratio_sig = False
+            if rtt_sig and self._cut_rtt is not None and rtt_med is not None and rtt_med > 0.9 * self._cut_rtt:
+                self._rtt_medians = []  # no: the path is simply slower now
+                rtt_sig = False
+        if ratio_sig or rtt_sig:
+            self._slow_down(ratio, rtt_med)
+            return
+        if self._slow_start:
+            self._set_window(min(self._cap(), self._window * 2))
+        else:
+            self._set_window(min(self._cap(), self._window + 1))
+        self._ratios = (self._ratios + [ratio])[-_AIMD_HISTORY:]
+        if rtt_med is not None:
+            self._rtt_medians = (self._rtt_medians + [rtt_med])[-_AIMD_HISTORY:]
 
 
 _LOCAL_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL, errno.ENOMEM}
@@ -2632,8 +2690,7 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
         s = None
         exc: Optional[BaseException] = None
         err: Optional[int] = None
-        if limiter is not None:
-            limiter.acquire()
+        ticket = limiter.acquire() if limiter is not None else None
         released = False
         try:
             t0 = time.monotonic()
@@ -2646,11 +2703,13 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
                 err = e.errno if isinstance(e, OSError) and isinstance(e.errno, int) else None
             outcome = _connect_outcome(err)
             if limiter is not None:
-                limiter.release(outcome, time.monotonic() - t0)
+                # only a SYN-ACK or RST from the target says how fast the target answers
+                rtt = time.monotonic() - t0 if exc is None and err in (0, errno.ECONNREFUSED) else None
+                limiter.release(outcome, rtt, ticket)
                 released = True
         finally:
             if limiter is not None and not released:
-                limiter.release("answer", 0.0)
+                limiter.release("answer", None, ticket)
 
         if outcome == "local":
             # our own resources ran out, the port was never really tried

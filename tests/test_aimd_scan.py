@@ -14,9 +14,9 @@ class RecordingLimiter(barescan.AdaptiveLimiter):
         super().__init__(200)
         self.seen = []
 
-    def release(self, outcome, rtt=0.0):
+    def release(self, outcome, rtt=None, ticket=None):
         self.seen.append((outcome, rtt))
-        super().release(outcome, rtt)
+        super().release(outcome, rtt, ticket)
 
 
 def closed_port():
@@ -95,6 +95,33 @@ class Outcomes(unittest.TestCase):
             barescan.tcp_scan_one("127.0.0.1", port, 1.0, 2, False, "127.0.0.1", limiter=lim)
         self.assertEqual(lim.in_flight, 0)
         self.assertEqual(len(lim.seen), 2)
+
+    def test_rtt_only_for_target_answers(self):
+        lim = RecordingLimiter()
+        r = barescan.tcp_scan_one("127.0.0.1", closed_port(), 1.0, 1, False, "127.0.0.1", limiter=lim)
+        self.assertIsInstance(lim.seen[-1][1], float)            # RST from the target
+        port = closed_port()
+        fake = failing_socket(lambda: socket.gaierror(-2, "Name or service not known"), None)
+        with mock.patch.object(barescan.socket, "socket", fake):
+            barescan.tcp_scan_one("127.0.0.1", port, 1.0, 1, False, "127.0.0.1", limiter=lim)
+        self.assertIsNone(lim.seen[-1][1])                        # not an answer from the target
+
+    def test_ticket_passed_back(self):
+        tickets = []
+
+        class TicketLimiter(barescan.AdaptiveLimiter):
+            def acquire(self):
+                t = super().acquire()
+                tickets.append(("acq", t))
+                return t
+
+            def release(self, outcome, rtt=None, ticket=None):
+                tickets.append(("rel", ticket))
+                super().release(outcome, rtt, ticket)
+
+        barescan.tcp_scan_one("127.0.0.1", closed_port(), 1.0, 1, False, "127.0.0.1", limiter=TicketLimiter(200))
+        self.assertEqual(tickets[0][1], tickets[1][1])
+        self.assertIsNotNone(tickets[1][1])
 
     def test_no_limiter_unchanged(self):
         with FakeServer(banner(b"SSH-2.0-OpenSSH_9.6\r\n")) as srv:

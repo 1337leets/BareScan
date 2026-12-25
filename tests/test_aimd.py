@@ -10,8 +10,8 @@ from barescan import AdaptiveLimiter
 
 def feed(lim, outcome, n, rtt=0.01, trace=None):
     for _ in range(n):
-        lim.acquire()
-        lim.release(outcome, rtt)
+        tk = lim.acquire()
+        lim.release(outcome, rtt if outcome == "answer" else None, tk)
         if trace is not None:
             trace.append(lim.window)
 
@@ -46,9 +46,10 @@ class Limiter(unittest.TestCase):
         lim = AdaptiveLimiter(200)
         feed(lim, "answer", 64)
         w = lim.window
-        feed(lim, "timeout", max(w, 16))
+        trace = []
+        feed(lim, "timeout", max(w, 16), trace=trace)
         self.assertEqual(lim.stats()["slowdowns"], 1)
-        self.assertEqual(lim.window, w // 2)
+        self.assertEqual(min(trace), w // 2)
 
     def test_rtt_inflation_halves(self):
         lim = AdaptiveLimiter(200)
@@ -74,10 +75,22 @@ class Limiter(unittest.TestCase):
 
     def test_local_error_halves_immediately(self):
         lim = AdaptiveLimiter(200)
-        feed(lim, "local", 1)
+        t1, t2 = lim.acquire(), lim.acquire()
+        lim.release("local", None, t1)
         self.assertEqual(lim.window, 8)
-        feed(lim, "local", 1)
+        # a second error from a connect started before the slowdown changes nothing
+        lim.release("local", None, t2)
         self.assertEqual(lim.window, 8)
+        # an error from a connect started after it halves again
+        feed(lim, "local", 1)
+        self.assertEqual(lim.window, 4)
+
+    def test_release_without_ticket_still_adapts(self):
+        lim = AdaptiveLimiter(200)
+        for _ in range(2000):
+            lim.acquire()
+            lim.release("answer", 0.01)
+        self.assertEqual(lim.window, 200)
 
     def test_fixed_mode(self):
         lim = AdaptiveLimiter(200, adaptive=False)
