@@ -2749,7 +2749,8 @@ def _connect_outcome(err: Optional[int]) -> str:
 
 
 def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: bool, host_header: str,
-                 deep: bool = False, limiter: Optional[AdaptiveLimiter] = None) -> Dict[str, Any]:
+                 deep: bool = False, limiter: Optional[AdaptiveLimiter] = None,
+                 tarpit: Optional[TarpitDetector] = None) -> Dict[str, Any]:
     r: Dict[str, Any] = {"proto": "tcp", "port": port, "service": COMMON_PORTS.get(port, ""), "state": "closed", "banner": ""}
     last_err: Union[int, str, None] = None
     attempt = 0
@@ -2806,7 +2807,14 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
             continue
         if err == 0:
             r["state"] = "open"
-            if need_banner:
+            if tarpit is not None:
+                tarpit.port_done("open")
+            if need_banner and tarpit is not None and not tarpit.should_probe(port):
+                # SYN proxy / tarpit suspected: one connection is all this port gets
+                r["responsive"] = False
+                r["note"] = "probing skipped (tarpit suspected)"
+                tarpit.note_skipped()
+            elif need_banner:
                 # Default: the handshake completed but no data has arrived yet.
                 # This is the main signal for SYN-proxy / ISP tarpit detection.
                 r["responsive"] = False
@@ -2827,6 +2835,8 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
                         r["responsive"] = True   # we got real bytes, so there is an application layer
                 except Exception:
                     r["banner"] = r.get("banner", "")
+                if tarpit is not None:
+                    tarpit.probe_done(bool(r.get("responsive")))
             try:
                 s.close()
             except Exception:
@@ -2853,6 +2863,8 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
                               errno.EHOSTUNREACH, errno.ENETUNREACH):
                 r["state"] = "filtered"
             # else: leave as "closed" default
+    if tarpit is not None:
+        tarpit.port_done(r["state"])
     return r
 
 def udp_scan_one(ip: str, port: int, timeout: float, dns_query_for: Optional[str] = None, need_banner: bool = False) -> Dict[str, Any]:
