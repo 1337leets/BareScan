@@ -50,8 +50,9 @@ class PickFilteredRetry(unittest.TestCase):
     def test_errors_not_counted(self):
         f = [(p, "filtered") for p in range(7000, 7003)]
         err = [(p, "error") for p in range(9000, 9010)]
-        r = recs(f + closed(5000, 2) + err)
-        self.assertEqual(barescan.pick_filtered_retry(r), ([7000, 7001, 7002], False))
+        # 3 of 4 finished ports are filtered, the 10 errors must not dilute that share
+        r = recs(f + closed(5000, 1) + err)
+        self.assertEqual(barescan.pick_filtered_retry(r), ([], True))
 
     def test_cap(self):
         f = [(p, "filtered") for p in range(20000, 20300)]

@@ -2761,7 +2761,7 @@ def pick_filtered_retry(tcp_results: List[Dict[str, Any]]) -> Tuple[List[int], b
     return ports[:RETRY_MAX_PORTS], common_only
 
 
-_LOCAL_ERRNOS ={errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL, errno.ENOMEM}
+_LOCAL_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL, errno.ENOMEM}
 _TIMEOUT_ERRNOS = {errno.EAGAIN, errno.EWOULDBLOCK, errno.ETIMEDOUT}
 
 
