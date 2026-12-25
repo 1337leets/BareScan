@@ -2608,51 +2608,108 @@ class AdaptiveLimiter:
         self._new_round()
 
 
+_LOCAL_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL, errno.ENOMEM}
+_TIMEOUT_ERRNOS = {errno.EAGAIN, errno.EWOULDBLOCK, errno.ETIMEDOUT}
+
+
+def _connect_outcome(err: Optional[int]) -> str:
+    """Classify a connect() result for the limiter: "answer", "timeout" or "local"."""
+    if err in _TIMEOUT_ERRNOS:
+        return "timeout"
+    if err in _LOCAL_ERRNOS:
+        return "local"
+    # success, RST, ICMP unreachable and anything unknown all came from the network
+    return "answer"
+
+
 def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: bool, host_header: str,
-                 deep: bool = False) -> Dict[str, Any]:
+                 deep: bool = False, limiter: Optional[AdaptiveLimiter] = None) -> Dict[str, Any]:
     r: Dict[str, Any] = {"proto": "tcp", "port": port, "service": COMMON_PORTS.get(port, ""), "state": "closed", "banner": ""}
-    last_err = None
-    for _ in range(max(1, retries)):
+    last_err: Union[int, str, None] = None
+    attempt = 0
+    local_retried = False
+    while attempt < max(1, retries):
+        s = None
+        exc: Optional[BaseException] = None
+        err: Optional[int] = None
+        if limiter is not None:
+            limiter.acquire()
+        released = False
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(timeout)
-            err = s.connect_ex((ip, port))
-            if err == 0:
-                r["state"] = "open"
-                if need_banner:
-                    # Default: the handshake completed but no data has arrived yet.
-                    # This is the main signal for SYN-proxy / ISP tarpit detection.
-                    r["responsive"] = False
-                    try:
-                        # The open socket becomes the pipeline's first connection
-                        res = tcp_probe(ip, port, timeout, host_header, existing_sock=s, deep=deep)
-                        r["banner"] = res.text[:4000]
-                        r["probe"] = res.probe
-                        r["service"] = _merge_service_name(r["service"], res.service)
-                        if res.tls is not None:
-                            r["tls"] = res.tls
-                        if res.fp:
-                            r["_probe_fp"] = res.fp
-                            # decoded binary reply: keep the readable summary (signing, encryption, domain ...)
-                            r["probe_summary"] = res.text
-                        if res.raw:
-                            r["_raw_banner"] = res.raw
-                            r["responsive"] = True   # we got real bytes, so there is an application layer
-                    except Exception:
-                        r["banner"] = r.get("banner", "")
+            t0 = time.monotonic()
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(timeout)
+                err = s.connect_ex((ip, port))
+            except Exception as e:
+                exc = e
+                err = e.errno if isinstance(e, OSError) and isinstance(e.errno, int) else None
+            outcome = _connect_outcome(err)
+            if limiter is not None:
+                limiter.release(outcome, time.monotonic() - t0)
+                released = True
+        finally:
+            if limiter is not None and not released:
+                limiter.release("answer", 0.0)
+
+        if outcome == "local":
+            # our own resources ran out, the port was never really tried
+            if s is not None:
                 try:
                     s.close()
                 except Exception:
                     pass
-                return r
-            else:
-                last_err = err
+            if not local_retried:
+                local_retried = True
+                time.sleep(0.05)
+                continue
+            r["state"] = "error"
+            r["_err"] = str(exc) if exc is not None else os.strerror(err or 0)
+            return r
+        local_retried = False
+        attempt += 1
+
+        if exc is not None:
+            last_err = str(exc)
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            continue
+        if err == 0:
+            r["state"] = "open"
+            if need_banner:
+                # Default: the handshake completed but no data has arrived yet.
+                # This is the main signal for SYN-proxy / ISP tarpit detection.
+                r["responsive"] = False
+                try:
+                    # The open socket becomes the pipeline's first connection
+                    res = tcp_probe(ip, port, timeout, host_header, existing_sock=s, deep=deep)
+                    r["banner"] = res.text[:4000]
+                    r["probe"] = res.probe
+                    r["service"] = _merge_service_name(r["service"], res.service)
+                    if res.tls is not None:
+                        r["tls"] = res.tls
+                    if res.fp:
+                        r["_probe_fp"] = res.fp
+                        # decoded binary reply: keep the readable summary (signing, encryption, domain ...)
+                        r["probe_summary"] = res.text
+                    if res.raw:
+                        r["_raw_banner"] = res.raw
+                        r["responsive"] = True   # we got real bytes, so there is an application layer
+                except Exception:
+                    r["banner"] = r.get("banner", "")
             try:
                 s.close()
             except Exception:
                 pass
-        except Exception as e:
-            last_err = str(e)
+            return r
+        last_err = err
+        try:
+            s.close()
+        except Exception:
+            pass
     # Map last errno to a more precise state:
     #   ECONNREFUSED       → "closed"   (real RST from target)
     #   EAGAIN/EWOULDBLOCK → "filtered" (Python translates connect timeout to this)
