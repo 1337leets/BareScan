@@ -2818,6 +2818,39 @@ def retry_filtered(ip: str, ports: List[int], timeout: float, need_banner: bool,
     return out
 
 
+# ------------------------
+# --deep budget for silent ports
+# ------------------------
+# Behind a SYN proxy or tarpit dozens of open ports send nothing at all, and trying every probe
+# on each of them costs hundreds of connections. Only the first few silent ports get the full
+# table. Ports that sent some bytes are not limited.
+DEEP_SILENT_BUDGET = 8
+
+
+class DeepBudget:
+    """Scan-wide, thread-safe count of silent ports that got every probe."""
+
+    def __init__(self, limit: int = DEEP_SILENT_BUDGET, enabled: bool = True) -> None:
+        self.limit = limit
+        self.enabled = enabled
+        self._lock = threading.Lock()
+        self._used = 0
+        self._skipped = 0
+
+    def take(self, tarpit_suspected: bool = False) -> bool:
+        with self._lock:
+            if tarpit_suspected or (self.enabled and self._used >= self.limit):
+                self._skipped += 1
+                return False
+            self._used += 1
+            return True
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {"budget": self.limit if self.enabled else None,
+                    "silent_probed": self._used, "skipped": self._skipped}
+
+
 _LOCAL_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL, errno.ENOMEM}
 _TIMEOUT_ERRNOS = {errno.EAGAIN, errno.EWOULDBLOCK, errno.ETIMEDOUT}
 
