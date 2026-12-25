@@ -2666,6 +2666,74 @@ class AdaptiveLimiter:
             self._rtt_medians = (self._rtt_medians + [rtt_med])[-_AIMD_HISTORY:]
 
 
+# ------------------------
+# Tarpit / SYN-proxy detection
+# ------------------------
+
+TARPIT_MIN_SILENT = 20
+TARPIT_SILENT_SHARE = 0.80
+TARPIT_OPEN_SHARE = 0.30
+
+
+class TarpitDetector:
+    """
+    A SYN proxy or tarpit completes the handshake on (almost) every port and then
+    says nothing. Probing all of those ports costs several connections each and
+    finds nothing, so once that pattern is clear only COMMON_PORTS keep full probing.
+    """
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self._lock = threading.Lock()
+        self._finished = 0      # TCP ports with a definite state
+        self._open = 0
+        self._probed = 0        # open ports whose probing finished
+        self._silent = 0        # ... and that sent nothing
+        self._suspected = False
+        self._after_open: Optional[int] = None
+        self._skipped = 0
+
+    @property
+    def suspected(self) -> bool:
+        return self._suspected
+
+    def port_done(self, state: str) -> None:
+        if state not in ("open", "closed", "filtered"):
+            return
+        with self._lock:
+            self._finished += 1
+            if state == "open":
+                self._open += 1
+            self._check()
+
+    def probe_done(self, got_data: bool) -> None:
+        with self._lock:
+            self._probed += 1
+            if not got_data:
+                self._silent += 1
+            self._check()
+
+    def should_probe(self, port: int) -> bool:
+        return not self._suspected or port in COMMON_PORTS
+
+    def note_skipped(self) -> None:
+        with self._lock:
+            self._skipped += 1
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {"suspected": self._suspected, "after_open_ports": self._after_open, "skipped": self._skipped}
+
+    def _check(self) -> None:
+        if not self.enabled or self._suspected:
+            return
+        if (self._silent >= TARPIT_MIN_SILENT
+                and self._silent >= TARPIT_SILENT_SHARE * self._probed
+                and self._open >= TARPIT_OPEN_SHARE * self._finished):
+            self._suspected = True
+            self._after_open = self._open
+
+
 _LOCAL_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL, errno.ENOMEM}
 _TIMEOUT_ERRNOS = {errno.EAGAIN, errno.EWOULDBLOCK, errno.ETIMEDOUT}
 
