@@ -11,7 +11,7 @@ Minimal, low-noise network service fingerprinting tool using conservative banner
 - TLS is tried on unknown ports that stay silent, and the certificate subject, issuer, expiry and self-signed status are reported
 - RDP security negotiation (classic RDP, TLS, CredSSP or a negotiation failure) without sending any credentials
 - Adaptive concurrency that slows down when the network or the target starts dropping connection attempts
-- Tarpit and SYN proxy detection that stops probing uncommon ports once almost every port looks open but stays silent
+- Tarpit and SYN proxy detection that stops probing uncommon ports once many ports look open and almost all of them stay silent
 - Optional `--deep` mode that tries every probe on ports that stay unidentified
 - SMB dialect and whether signing is required (445, and 139 through a NetBIOS session)
 - Microsoft SQL Server version, release year and encryption setting from the TDS pre-login reply
@@ -113,7 +113,7 @@ A target that never answers at all is most likely behind a firewall that drops e
 
 ## Tarpit and SYN proxy detection
 
-Some firewalls complete the TCP handshake on every port and then never send anything. To a connect scan every port then looks open, and probing each of them costs a few seconds and two or three connections while finding nothing. BareScan keeps count while it scans. Once at least 20 open ports have been probed without a single byte coming back, at least 80 percent of the probed open ports were silent, and at least 30 percent of all finished ports look open, it decides that a tarpit or SYN proxy is likely. From then on only the ports in `COMMON_PORTS` are still probed, so a real SSH or web server behind the proxy is still found, and every other open port is reported after a single connection with the note `probing skipped (tarpit suspected)`. The open share condition keeps hosts that simply have many quiet ports, such as Windows RPC endpoints, from being flagged. A warning is printed once when this happens, the summary shows how many ports were skipped, and the JSON output has a `tarpit` key. `--probe-all` turns this off.
+Some firewalls complete the TCP handshake on every port and then never send anything. To a connect scan every port then looks open, and probing each of them costs a few seconds and two or three connections while finding nothing. BareScan keeps count while it scans. Once at least 20 open ports have been probed without a single byte coming back, at least 80 percent of the probed open ports were silent, and at least 30 percent of all finished ports look open, it decides that a tarpit or SYN proxy is likely. Probes that are already running at that moment still finish, and with many threads that can be a couple of hundred ports. Every open port that has not been probed yet is then reported after a single connection with the note `probing skipped (tarpit suspected)`, except the ports in `COMMON_PORTS`, so a real SSH or web server behind the proxy is still found. Because of this a port list no longer than the thread count is always probed in full. The open share condition keeps hosts that simply have many quiet ports, such as Windows RPC endpoints, from being flagged. A large range of forwarded ports that are open but silent can still be flagged, and the note and `--probe-all` make that easy to see and undo. A warning is printed once when this happens, the summary shows how many ports were skipped, and the JSON output has a `tarpit` key.
 
 ## How probing works
 

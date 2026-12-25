@@ -47,6 +47,7 @@ class TarpitCli(unittest.TestCase):
 
     def test_warning_and_summary(self):
         self.assertEqual(self.out.count("[!] Tarpit suspected after"), 1)
+        self.assertRegex(self.out, r"\[!\] Tarpit suspected after \d+ probed open ports, uncommon ports not probed yet will be skipped")
         self.assertRegex(self.out, re.compile(r"^Tarpit: probing skipped on \d+ open ports$", re.M))
         self.assertIs(self.data["tarpit"]["suspected"], True)
         self.assertGreaterEqual(self.data["tarpit"]["skipped"], 1)
@@ -54,7 +55,7 @@ class TarpitCli(unittest.TestCase):
         self.assertEqual(len(notes), self.data["tarpit"]["skipped"])
 
     def test_json_tarpit_key(self):
-        self.assertEqual(set(self.data["tarpit"]), {"suspected", "after_open_ports", "skipped"})
+        self.assertEqual(set(self.data["tarpit"]), {"suspected", "after_probed_ports", "skipped"})
 
     def test_probe_all_flag(self):
         self.assertIs(self.data_all["tarpit"]["suspected"], False)

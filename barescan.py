@@ -2690,7 +2690,7 @@ class TarpitDetector:
         self._probed = 0        # open ports whose probing finished
         self._silent = 0        # ... and that sent nothing
         self._suspected = False
-        self._after_open: Optional[int] = None
+        self._after_probed: Optional[int] = None
         self._skipped = 0
 
     @property
@@ -2722,7 +2722,7 @@ class TarpitDetector:
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
-            return {"suspected": self._suspected, "after_open_ports": self._after_open, "skipped": self._skipped}
+            return {"suspected": self._suspected, "after_probed_ports": self._after_probed, "skipped": self._skipped}
 
     def _check(self) -> None:
         if not self.enabled or self._suspected:
@@ -2731,7 +2731,7 @@ class TarpitDetector:
                 and self._silent >= TARPIT_SILENT_SHARE * self._probed
                 and self._open >= TARPIT_OPEN_SHARE * self._finished):
             self._suspected = True
-            self._after_open = self._open
+            self._after_probed = self._probed
 
 
 _LOCAL_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL, errno.ENOMEM}
@@ -3149,8 +3149,9 @@ def main() -> None:
 
                     if tarpit is not None and tarpit.suspected and not tarpit_warned:
                         tarpit_warned = True
-                        print(f"[!] Tarpit suspected after {tarpit.stats()['after_open_ports']} open ports, "
-                              f"probing only common ports from now on")
+                        # probes already running when this was noticed still finish normally
+                        print(f"[!] Tarpit suspected after {tarpit.stats()['after_probed_ports']} probed open ports, "
+                              f"uncommon ports not probed yet will be skipped")
                     print(format_line(rec, show_preview_flag, console_preview))
 
     except KeyboardInterrupt:

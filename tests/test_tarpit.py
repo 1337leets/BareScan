@@ -24,7 +24,24 @@ class Detector(unittest.TestCase):
         d = TarpitDetector()
         silent_open(d, 25)
         self.assertTrue(d.suspected)
-        self.assertEqual(d.stats()["after_open_ports"], 20)
+        self.assertEqual(d.stats()["after_probed_ports"], 20)
+
+    def test_count_is_probed_ports_not_connected_ports(self):
+        # 200 connects finish at once, probes finish seconds later one by one
+        d = TarpitDetector()
+        for _ in range(200):
+            d.port_done("open")
+        for _ in range(20):
+            d.probe_done(False)
+        self.assertTrue(d.suspected)
+        self.assertEqual(d.stats()["after_probed_ports"], 20)
+
+    def test_filtered_ports_count_in_denominator(self):
+        d = TarpitDetector()
+        for _ in range(100):
+            d.port_done("filtered")
+        silent_open(d, 20)
+        self.assertFalse(d.suspected)
 
     def test_should_probe_common_only_after_suspicion(self):
         d = TarpitDetector()
@@ -70,7 +87,7 @@ class Detector(unittest.TestCase):
         silent_open(d, 100)
         self.assertFalse(d.suspected)
         self.assertTrue(d.should_probe(31337))
-        self.assertEqual(d.stats(), {"suspected": False, "after_open_ports": None, "skipped": 0})
+        self.assertEqual(d.stats(), {"suspected": False, "after_probed_ports": None, "skipped": 0})
 
     def test_thread_safety(self):
         d = TarpitDetector()
@@ -80,7 +97,7 @@ class Detector(unittest.TestCase):
         for t in ts:
             t.join(10)
         self.assertTrue(d.suspected)
-        self.assertGreaterEqual(d.stats()["after_open_ports"], 20)
+        self.assertGreaterEqual(d.stats()["after_probed_ports"], 20)
 
     def test_stats_skipped(self):
         d = TarpitDetector()
