@@ -2761,6 +2761,52 @@ def pick_filtered_retry(tcp_results: List[Dict[str, Any]]) -> Tuple[List[int], b
     return ports[:RETRY_MAX_PORTS], common_only
 
 
+def retry_timeout(timeout: float) -> float:
+    """Twice the scan timeout, capped at RETRY_TIMEOUT_CAP, but never shorter than the scan timeout."""
+    return max(timeout, min(2 * timeout, RETRY_TIMEOUT_CAP))
+
+
+def retry_filtered(ip: str, ports: List[int], timeout: float, need_banner: bool, host_header: str,
+                   deep: bool = False, tarpit: Optional["TarpitDetector"] = None) -> Dict[int, Dict[str, Any]]:
+    """One more connect per port, a few at a time, with a longer timeout.
+
+    Retried results feed neither the limiter nor the tarpit detector. A suspected tarpit still
+    keeps uncommon ports from being probed.
+    """
+    out: Dict[int, Dict[str, Any]] = {}
+    if not ports:
+        return out
+    t = retry_timeout(timeout)
+
+    def one(port: int) -> Dict[str, Any]:
+        nb = need_banner and (tarpit is None or tarpit.should_probe(port))
+        # looked up at call time so the scan function can be swapped out in tests
+        return tcp_scan_one(ip, port, t, 1, nb, host_header, deep, None, None)
+
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(RETRY_THREADS, len(ports)))
+    futs: Dict[Any, int] = {}
+    try:
+        futs = {ex.submit(one, p): p for p in ports}
+        for fut in concurrent.futures.as_completed(futs):
+            port = futs[fut]
+            try:
+                r = fut.result()
+            except Exception as e:
+                r = {"proto": "tcp", "port": port, "service": COMMON_PORTS.get(port, ""), "state": "error",
+                     "_err": str(e), "banner": ""}
+            r["retried"] = True
+            if r.get("state") not in ("filtered", "error"):
+                r["note"] = f"{r['note']}, recovered on retry" if r.get("note") else "recovered on retry"
+            out[port] = r
+    except KeyboardInterrupt:
+        for f in futs:
+            f.cancel()
+        raise
+    finally:
+        ex.shutdown(wait=False)
+    return out
+
+
 _LOCAL_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL, errno.ENOMEM}
 _TIMEOUT_ERRNOS = {errno.EAGAIN, errno.EWOULDBLOCK, errno.ETIMEDOUT}
 
