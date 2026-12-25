@@ -2734,7 +2734,34 @@ class TarpitDetector:
             self._after_probed = self._probed
 
 
-_LOCAL_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL, errno.ENOMEM}
+# ------------------------
+# Filtered-port retry
+# ------------------------
+# A filtered port may only have lost a packet while the link was busy. These ports get one more,
+# slower try at the end. When most ports are filtered a firewall is probably dropping everything,
+# so only common ports are worth another connect.
+RETRY_MAX_PORTS = 256
+RETRY_THREADS = 8
+RETRY_FILTERED_SHARE = 0.5
+RETRY_TIMEOUT_CAP = 10.0
+
+
+def pick_filtered_retry(tcp_results: List[Dict[str, Any]]) -> Tuple[List[int], bool]:
+    """Return (ports to retry, common_only) from TCP results in scan order."""
+    finished = [r for r in tcp_results if r.get("state") in ("open", "closed", "filtered")]
+    filtered = [r["port"] for r in finished if r.get("state") == "filtered"]
+    if not filtered:
+        return [], False
+    common_only = len(filtered) > RETRY_FILTERED_SHARE * len(finished)
+    common = [p for p in filtered if p in COMMON_PORTS]
+    if common_only:
+        ports = common
+    else:
+        ports = common + [p for p in filtered if p not in COMMON_PORTS]
+    return ports[:RETRY_MAX_PORTS], common_only
+
+
+_LOCAL_ERRNOS ={errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL, errno.ENOMEM}
 _TIMEOUT_ERRNOS = {errno.EAGAIN, errno.EWOULDBLOCK, errno.ETIMEDOUT}
 
 
