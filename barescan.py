@@ -2809,7 +2809,9 @@ def main() -> None:
     p.add_argument("--udp", action="store_true", help="scan both TCP and UDP (TCP+UDP)")
     p.add_argument("--udp-only", action="store_true", help="scan only UDP (no TCP)")
     p.add_argument("--timeout", "-t", type=_parse_timeout, default=1.0, help="per-port timeout (s)")
-    p.add_argument("--threads", "-T", type=int, default=200, help="worker threads")
+    p.add_argument("--threads", "-T", type=int, default=200, help="worker threads (upper limit for adaptive concurrency)")
+    p.add_argument("--no-adaptive", action="store_true",
+                   help="use a fixed number of concurrent connects (--threads) instead of adapting to the network")
     p.add_argument("--fingerprint", action="store_true", help="run banner-based fingerprinting (console + JSON fields)")
     p.add_argument("--banner", action="store_true", help="grab full banners (JSON); console shows short preview only when fingerprint not used")
     p.add_argument("--raw", action="store_true", help="include raw banner bytes (base64) in JSON output (use with --banner)")
@@ -2868,7 +2870,9 @@ def main() -> None:
 
     scan_type_str = "UDP only" if (scan_udp and not scan_tcp) else ("TCP+UDP" if (scan_udp and scan_tcp) else "TCP only")
     print(f"Target: {display_target} → {ip}")
-    print(f"Scan type: {scan_type_str}  Ports: {len(ports)}  Threads: {args.threads}  Timeout: {args.timeout}s")
+    limiter = AdaptiveLimiter(args.threads, adaptive=not args.no_adaptive)
+    threads_str = str(args.threads) if args.no_adaptive else f"adaptive (max {args.threads})"
+    print(f"Scan type: {scan_type_str}  Ports: {len(ports)}  Threads: {threads_str}  Timeout: {args.timeout}s")
     start_ts = datetime.now(timezone.utc).isoformat()
     start_time = time.time()
 
@@ -2884,7 +2888,8 @@ def main() -> None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=actual_threads) as ex:
             for proto, port in ordered_keys:
                 if proto == "tcp":
-                    fut = ex.submit(tcp_scan_one, ip, port, args.timeout, args.retries, need_banner_flag, host_header, args.deep)
+                    fut = ex.submit(tcp_scan_one, ip, port, args.timeout, args.retries, need_banner_flag, host_header, args.deep,
+                                    limiter)
                 else:
                     fut = ex.submit(udp_scan_one, ip, port, args.timeout, domain_for_query, need_banner_flag)
                 future_to_key[fut] = (proto, port)
@@ -3065,6 +3070,9 @@ def main() -> None:
             print(f"[!] Many no-data ports - upstream SYN-proxy or tarpit likely.")
     if intercept_flagged > 0:
         print(f"[!] ISP intercept suspected: {intercept_flagged} port(s) redirected off-target.")
+    if scan_tcp and not args.no_adaptive:
+        st = limiter.stats()
+        print(f"Concurrency: min {st['min_window']}, max {st['max_window']}, slowdowns {st['slowdowns']}")
     print(f"Duration: {end_time - start_time:.2f}s")
 
     # JSON output
@@ -3098,6 +3106,8 @@ def main() -> None:
             "results": sanitized,
             "os_guess": os_guess or {}
         }
+        if scan_tcp:
+            out["concurrency"] = limiter.stats()
         try:
             with open(args.json, "w", encoding="utf-8") as f:
                 json.dump(out, f, ensure_ascii=False, indent=2)

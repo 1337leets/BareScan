@@ -10,6 +10,7 @@ Minimal, low-noise network service fingerprinting tool using conservative banner
 - Service detection from the response rather than the port number, so SSH on 2222 or HTTP on 8081 is still recognised
 - TLS is tried on unknown ports that stay silent, and the certificate subject, issuer, expiry and self-signed status are reported
 - RDP security negotiation (classic RDP, TLS, CredSSP or a negotiation failure) without sending any credentials
+- Adaptive concurrency that slows down when the network or the target starts dropping connection attempts
 - Optional `--deep` mode that tries every probe on ports that stay unidentified
 - SMB dialect and whether signing is required (445, and 139 through a NetBIOS session)
 - Microsoft SQL Server version, release year and encryption setting from the TDS pre-login reply
@@ -68,7 +69,7 @@ Because of this, scanning the same target from two different vantage points and 
 ## Usage & options (highlights)
 
 ```
-usage: barescan.py target [-p PORTS] [--udp] [--udp-only] [-t TIMEOUT] [-T THREADS]
+usage: barescan.py target [-p PORTS] [--udp] [--udp-only] [-t TIMEOUT] [-T THREADS] [--no-adaptive]
                          [--fingerprint] [--banner] [--raw] [--retries N] [--deep]
                          [--open] [--json FILE] [--dns-domain DOMAIN]
 ```
@@ -78,7 +79,8 @@ Key flags:
 - `-p`, `--ports` — comma list or ranges, e.g. `22,80,1-1024`. Default: common ports set in `COMMON_PORTS`.
 - `--udp`, `--udp-only` — include UDP scanning (UDP is optional by default).
 - `-t`, `--timeout` — per-port timeout in seconds (accepts `,` or `.` decimal).
-- `-T`, `--threads` — worker threads (default 200).
+- `-T`, `--threads` — worker threads (default 200). With adaptive concurrency this is the upper limit.
+- `--no-adaptive` — keep `--threads` connection attempts in flight all the time, as older versions did.
 - `--fingerprint` — attempt fingerprint extraction (adds `fp_*` fields to JSON).
 - `--banner` — include banner text in JSON output. Required for the responsive / no-data distinction.
 - `--raw` — include raw banner bytes as base64 (only with `--banner`).
@@ -100,6 +102,12 @@ Key flags:
 TCP open: 3, closed: 1, filtered: 1
 TCP responsive: 2, no-data: 1
 ```
+
+## Adaptive concurrency
+
+BareScan does not open 200 connections at once from the start. It begins with 16 connection attempts in flight and doubles that number after each round in which the target behaves as before. A round is at least 16 finished attempts. When the share of timed out attempts rises clearly above what this target normally shows, or when answering ports take much longer to answer than they did at first, the number is halved. Running out of local sockets halves it at once and the affected port is tried again. It never drops below 4 and never exceeds `--threads`.
+
+A target that never answers at all is most likely behind a firewall that drops everything, so its timeouts are not read as congestion. Such a target is scanned with up to 64 attempts in flight. If halving does not bring the timeout share down, BareScan treats the new level as the normal behaviour of the target and speeds up again. The point of all this is to put less load on slow or lossy links, such as a phone on mobile data or a VPN, and to avoid ports being reported as filtered only because the link was overloaded. The summary line `Concurrency: min A, max B, slowdowns C` and the `concurrency` key in the JSON output show what happened during a scan.
 
 ## How probing works
 
