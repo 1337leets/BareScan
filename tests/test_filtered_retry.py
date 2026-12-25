@@ -87,7 +87,8 @@ class Recorder:
         self.active = 0
         self.max_active = 0
 
-    def __call__(self, ip, port, timeout, retries, need_banner, host_header, deep=False, limiter=None, tarpit=None):
+    def __call__(self, ip, port, timeout, retries, need_banner, host_header, deep=False, limiter=None, tarpit=None,
+                 deep_budget=None):
         with self.lock:
             self.calls.append(dict(port=port, timeout=timeout, retries=retries, need_banner=need_banner,
                                    limiter=limiter, tarpit=tarpit))

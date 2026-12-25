@@ -798,6 +798,7 @@ class ProbeResult:
     tls: Optional[Dict[str, Any]] = None
     connections: int = 0
     fp: Optional[Dict[str, str]] = None
+    deep_skipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -1667,9 +1668,10 @@ def _tls_session(sock: socket.socket, ctx: ProbeCtx, inner: Probe, res: ProbeRes
 
 
 def run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
-               dial: Callable[[], socket.socket], deep: bool = False) -> ProbeResult:
+               dial: Callable[[], socket.socket], deep: bool = False,
+               deep_gate: Optional[Callable[[], bool]] = None) -> ProbeResult:
     """Identify the service on an open TCP port (see _run_probes)."""
-    res = _run_probes(port, ctx, first_sock, dial, deep)
+    res = _run_probes(port, ctx, first_sock, dial, deep, deep_gate)
     if not res.service:
         # probe names the probe that identified the service, so nothing here
         res.probe = ""
@@ -1677,7 +1679,8 @@ def run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
 
 
 def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
-                dial: Callable[[], socket.socket], deep: bool = False) -> ProbeResult:
+                dial: Callable[[], socket.socket], deep: bool = False,
+                deep_gate: Optional[Callable[[], bool]] = None) -> ProbeResult:
     """
     Identify the service on an open TCP port.
 
@@ -1686,7 +1689,8 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
     2. Wait for the server to speak (SSH, FTP, SMTP, MySQL ... talk first).
     3. Send the port's priority probe on the same socket (HTTP GET on unknown ports).
     4. Nothing at all came back: try TLS on a new connection.
-    5. With deep=True, try every remaining probe, one connection each.
+    5. With deep=True, try every remaining probe, one connection each. A port that
+       sent nothing at all asks deep_gate first and skips this step if it says no.
 
     Default mode uses at most 3 connections. first_sock belongs to the caller,
     every socket dialled here is closed here.
@@ -1764,6 +1768,9 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                 return res
 
         # 5. deep: the rest of the table, one connection per probe
+        if deep and not res.raw and deep_gate is not None and not deep_gate():
+            res.deep_skipped = True
+            return res
         if deep:
             for p in PROBES:
                 if p.name in tried:
@@ -1790,7 +1797,8 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
 
 
 def tcp_probe(ip: str, port: int, timeout: float, host_header: Optional[str] = None,
-              existing_sock: Optional[socket.socket] = None, deep: bool = False) -> ProbeResult:
+              existing_sock: Optional[socket.socket] = None, deep: bool = False,
+              deep_gate: Optional[Callable[[], bool]] = None) -> ProbeResult:
     """
     Run the probe pipeline against ip:port. If existing_sock is given it is used
     as the first connection and stays open (the caller owns it). Otherwise a
@@ -1812,7 +1820,7 @@ def tcp_probe(ip: str, port: int, timeout: float, host_header: Optional[str] = N
             first.settimeout(sock_timeout)
         except OSError:
             pass
-        return run_probes(port, ctx, first, dial, deep=deep)
+        return run_probes(port, ctx, first, dial, deep=deep, deep_gate=deep_gate)
     except Exception:
         return ProbeResult()
     finally:
@@ -2771,7 +2779,8 @@ def retry_timeout(timeout: float) -> float:
 
 def retry_filtered(ip: str, ports: List[int], timeout: float, need_banner: bool, host_header: str,
                    deep: bool = False, tarpit: Optional["TarpitDetector"] = None,
-                   results: Optional[Dict[int, Dict[str, Any]]] = None) -> Dict[int, Dict[str, Any]]:
+                   results: Optional[Dict[int, Dict[str, Any]]] = None,
+                   deep_budget: Optional["DeepBudget"] = None) -> Dict[int, Dict[str, Any]]:
     """One more connect per port, a few at a time, with a longer timeout.
 
     Retried results feed neither the limiter nor the tarpit detector. A suspected tarpit still
@@ -2786,7 +2795,7 @@ def retry_filtered(ip: str, ports: List[int], timeout: float, need_banner: bool,
     def one(port: int) -> Dict[str, Any]:
         gated = need_banner and tarpit is not None and not tarpit.should_probe(port)
         # looked up at call time so the scan function can be swapped out in tests
-        r = tcp_scan_one(ip, port, t, 1, need_banner and not gated, host_header, deep, None, None)
+        r = tcp_scan_one(ip, port, t, 1, need_banner and not gated, host_header, deep, None, None, deep_budget)
         if gated and r.get("state") == "open":
             # same marking as an open port skipped in the main scan
             r["responsive"] = False
@@ -2867,7 +2876,8 @@ def _connect_outcome(err: Optional[int]) -> str:
 
 def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: bool, host_header: str,
                  deep: bool = False, limiter: Optional[AdaptiveLimiter] = None,
-                 tarpit: Optional[TarpitDetector] = None) -> Dict[str, Any]:
+                 tarpit: Optional[TarpitDetector] = None,
+                 deep_budget: Optional[DeepBudget] = None) -> Dict[str, Any]:
     r: Dict[str, Any] = {"proto": "tcp", "port": port, "service": COMMON_PORTS.get(port, ""), "state": "closed", "banner": ""}
     last_err: Union[int, str, None] = None
     attempt = 0
@@ -2937,7 +2947,12 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
                 r["responsive"] = False
                 try:
                     # The open socket becomes the pipeline's first connection
-                    res = tcp_probe(ip, port, timeout, host_header, existing_sock=s, deep=deep)
+                    gate = None
+                    if deep and deep_budget is not None:
+                        gate = lambda: deep_budget.take(tarpit is not None and tarpit.suspected)
+                    res = tcp_probe(ip, port, timeout, host_header, existing_sock=s, deep=deep, deep_gate=gate)
+                    if res.deep_skipped:
+                        r["note"] = "deep skipped (many silent ports)"
                     r["banner"] = res.text[:4000]
                     r["probe"] = res.probe
                     r["service"] = _merge_service_name(r["service"], res.service)
