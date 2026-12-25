@@ -2752,6 +2752,9 @@ def pick_filtered_retry(tcp_results: List[Dict[str, Any]]) -> Tuple[List[int], b
     filtered = [r["port"] for r in finished if r.get("state") == "filtered"]
     if not filtered:
         return [], False
+    if len(filtered) == len(finished):
+        # nothing answered at all, a dead host or a drop-all firewall, another try only adds noise
+        return [], True
     common_only = len(filtered) > RETRY_FILTERED_SHARE * len(finished)
     common = [p for p in filtered if p in COMMON_PORTS]
     if common_only:
@@ -2781,9 +2784,15 @@ def retry_filtered(ip: str, ports: List[int], timeout: float, need_banner: bool,
     t = retry_timeout(timeout)
 
     def one(port: int) -> Dict[str, Any]:
-        nb = need_banner and (tarpit is None or tarpit.should_probe(port))
+        gated = need_banner and tarpit is not None and not tarpit.should_probe(port)
         # looked up at call time so the scan function can be swapped out in tests
-        return tcp_scan_one(ip, port, t, 1, nb, host_header, deep, None, None)
+        r = tcp_scan_one(ip, port, t, 1, need_banner and not gated, host_header, deep, None, None)
+        if gated and r.get("state") == "open":
+            # same marking as an open port skipped in the main scan
+            r["responsive"] = False
+            r["note"] = "probing skipped (tarpit suspected)"
+            tarpit.note_skipped()
+        return r
 
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(RETRY_THREADS, len(ports)))
     futs: Dict[Any, int] = {}
@@ -3262,8 +3271,12 @@ def main() -> None:
                 rec = retried.get(port)
                 if rec is None:
                     continue
+                if rec.get("state") == "error":
+                    # a local error says nothing about the port, keep the filtered result
+                    results_map[("tcp", port)]["retried"] = True
+                    continue
                 results_map[("tcp", port)] = rec
-                if rec.get("state") in ("filtered", "error"):
+                if rec.get("state") == "filtered":
                     continue
                 answered += 1
                 if args.open and rec.get("state") != "open":

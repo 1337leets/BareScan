@@ -58,6 +58,11 @@ class PickFilteredRetry(unittest.TestCase):
         r = recs(f + closed(5000, 1) + err)
         self.assertEqual(barescan.pick_filtered_retry(r), ([], True))
 
+    def test_nothing_answered_gives_nothing(self):
+        # default port list on a dead host: every port is common and filtered
+        r = recs([(p, "filtered") for p in sorted(barescan.COMMON_PORTS)])
+        self.assertEqual(barescan.pick_filtered_retry(r), ([], True))
+
     def test_cap(self):
         f = [(p, "filtered") for p in range(20000, 20300)]
         r = recs(f + closed(30000, 400))
@@ -156,6 +161,18 @@ class RetryFiltered(unittest.TestCase):
         nb = {c["port"]: c["need_banner"] for c in rec.calls}
         self.assertEqual(nb, {7000: False, 22: True})
         self.assertEqual(d.stats(), before)
+
+    def test_tarpit_skip_marked(self):
+        d = barescan.TarpitDetector()
+        for _ in range(25):
+            d.port_done("open")
+            d.probe_done(False)
+        skipped = d.stats()["skipped"]
+        rec = Recorder(result=lambda p: {"proto": "tcp", "port": p, "state": "open", "banner": ""})
+        out = run(rec, [7000], tarpit=d)
+        self.assertIs(out[7000]["responsive"], False)
+        self.assertEqual(out[7000]["note"], "probing skipped (tarpit suspected), recovered on retry")
+        self.assertEqual(d.stats()["skipped"], skipped + 1)
 
     def test_worker_exception(self):
         out = run(Recorder(exc=RuntimeError("boom")), [7000])

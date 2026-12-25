@@ -99,6 +99,25 @@ class FilteredRetryCli(unittest.TestCase):
         self.assertNotIn("Retried", out)
         self.assertEqual(data["filtered_retry"], {"retried": 0, "answered": 0, "common_only": False})
 
+    def test_error_on_retry_keeps_filtered(self):
+        closed = closed_ports(3)
+        port = closed_ports(1)[0]
+        seen = set()
+
+        def scan(ip, p, *a, **kw):
+            if p == port:
+                if p in seen:
+                    return {"proto": "tcp", "port": p, "service": "", "state": "error", "_err": "ENOBUFS", "banner": ""}
+                seen.add(p)
+                return filtered_rec(p)
+            return REAL_SCAN(ip, p, *a, **kw)
+        out, data = run_main([port] + closed, scan)
+        self.assertIn("Retried 1 filtered ports, 0 answered", out)
+        self.assertIn("filtered: 1", out)
+        r = record(data, port)
+        self.assertEqual(r["state"], "filtered")
+        self.assertIs(r["retried"], True)
+
     def test_disabled(self):
         closed = closed_ports(3)
         with FakeServer(banner(b"SSH-2.0-x\r\n")) as srv:
