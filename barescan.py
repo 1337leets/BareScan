@@ -3182,9 +3182,12 @@ def main() -> None:
     p.add_argument("--banner", action="store_true", help="grab full banners (JSON); console shows short preview only when fingerprint not used")
     p.add_argument("--raw", action="store_true", help="include raw banner bytes (base64) in JSON output (use with --banner)")
     p.add_argument("--retries", type=int, default=1, help="connect retries")
-    p.add_argument("--deep", action="store_true", help="try every probe on ports that stay unidentified (more connections)")
+    p.add_argument("--deep", action="store_true",
+                   help="try every probe on ports that stay unidentified, completely silent ports only for the first "
+                        f"{DEEP_SILENT_BUDGET} (more connections)")
     p.add_argument("--probe-all", action="store_true",
-                   help="probe every open port even when a tarpit or SYN proxy is suspected (more connections)")
+                   help="probe every open port even when a tarpit or SYN proxy is suspected, and lift the --deep "
+                        "limit for silent ports (more connections)")
     p.add_argument("--no-retry-filtered", action="store_true",
                    help="do not retry filtered TCP ports once more at the end")
     p.add_argument("--open", action="store_true", help="print only open ports")
@@ -3249,6 +3252,7 @@ def main() -> None:
     # --deep only makes sense with probing, so it switches probing on by itself
     need_banner_flag = (args.banner or args.fingerprint or args.deep)
     tarpit = TarpitDetector(enabled=not args.probe_all) if need_banner_flag else None
+    deep_budget = DeepBudget(enabled=not args.probe_all) if args.deep else None
     tarpit_warned = False
     interrupted = False
     retry_stats: Optional[Dict[str, Any]] = None
@@ -3263,7 +3267,7 @@ def main() -> None:
             for proto, port in ordered_keys:
                 if proto == "tcp":
                     fut = ex.submit(tcp_scan_one, ip, port, args.timeout, args.retries, need_banner_flag, host_header, args.deep,
-                                    limiter, tarpit)
+                                    limiter, tarpit, deep_budget)
                 else:
                     fut = ex.submit(udp_scan_one, ip, port, args.timeout, domain_for_query, need_banner_flag)
                 future_to_key[fut] = (proto, port)
@@ -3312,7 +3316,7 @@ def main() -> None:
             retried: Dict[int, Dict[str, Any]] = {}
             try:
                 retry_filtered(ip, retry_ports, args.timeout, need_banner_flag, host_header,
-                               args.deep, tarpit, results=retried)
+                               args.deep, tarpit, results=retried, deep_budget=deep_budget)
             except KeyboardInterrupt:
                 print("\n[!] Interrupted by user.")
             for port in ports:
@@ -3395,6 +3399,8 @@ def main() -> None:
         print(f"[!] ISP intercept suspected: {intercept_flagged} port(s) redirected off-target.")
     if tarpit is not None and scan_tcp and tarpit.stats()["skipped"] > 0:
         print(f"Tarpit: probing skipped on {tarpit.stats()['skipped']} open ports")
+    if deep_budget is not None and scan_tcp and deep_budget.stats()["skipped"] > 0:
+        print(f"Deep: skipped on {deep_budget.stats()['skipped']} silent ports (budget {deep_budget.limit})")
     if scan_tcp and not args.no_adaptive:
         st = limiter.stats()
         print(f"Concurrency: min {st['min_window']}, max {st['max_window']}, slowdowns {st['slowdowns']}")
@@ -3437,6 +3443,8 @@ def main() -> None:
             out["tarpit"] = tarpit.stats()
         if retry_stats is not None:
             out["filtered_retry"] = retry_stats
+        if scan_tcp and deep_budget is not None:
+            out["deep"] = deep_budget.stats()
         try:
             with open(args.json, "w", encoding="utf-8") as f:
                 json.dump(out, f, ensure_ascii=False, indent=2)

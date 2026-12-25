@@ -86,8 +86,8 @@ Key flags:
 - `--fingerprint` — attempt fingerprint extraction (adds `fp_*` fields to JSON).
 - `--banner` — include banner text in JSON output. Required for the responsive / no-data distinction.
 - `--raw` — include raw banner bytes as base64 (only with `--banner`).
-- `--deep` — try every probe on ports that stay unidentified. Uses one extra connection per probe and turns probing on by itself.
-- `--probe-all` — keep probing every open port even when a tarpit or SYN proxy is suspected.
+- `--deep` — try every probe on ports that stay unidentified. Uses one extra connection per probe and turns probing on by itself. Ports that send nothing at all get this only for the first 8 of them.
+- `--probe-all` — keep probing every open port even when a tarpit or SYN proxy is suspected, and lift the `--deep` limit for silent ports.
 - `--no-retry-filtered` — do not retry filtered TCP ports once more at the end.
 - `--open` — print only open ports to console.
 - `--json` — save full output to specified JSON file.
@@ -129,6 +129,8 @@ Every open TCP port goes through the same steps, and the service is named from w
 2. Send the probe registered for that port on the same connection. Unknown ports get an HTTP GET, since HTTP is the most common service on odd ports.
 3. If nothing at all came back, or the reply was a TLS server complaining about plaintext (a TLS alert record or an error page such as nginx's "plain HTTP request was sent to HTTPS port"), open a second connection and try TLS. When the handshake works the first two steps run again inside the TLS session, so HTTPS on 4443 is reported as HTTPS together with its certificate.
 4. With `--deep`, every remaining probe in the table is tried on its own connection until one matches.
+
+Behind a SYN proxy or tarpit many open ports send nothing at all, and the full table would cost about 16 connections and several seconds on each of them. Ports that sent some bytes always get the full table, but ports that stayed completely silent get it only for the first 8 such ports in a scan. The others keep the result of the default steps with the note `deep skipped (many silent ports)`, and the summary and the `deep` key in the JSON output show how many were skipped. When a tarpit is already suspected silent ports are not deep probed at all. A single port scanned with `-p` and `--deep` is always probed in full, and `--probe-all` removes the limit.
 
 Known TLS ports (443, 8443, 993, 995) start with TLS directly and fall back to plain text if the handshake fails. In the default mode a port costs at most three connections. Probes never send credentials or try to log in, and RDP stops right after the TLS handshake.
 
