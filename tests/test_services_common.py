@@ -37,9 +37,9 @@ class RecvFrame(unittest.TestCase):
         with FakeServer(header_only) as srv:
             s = connect(srv)
             try:
-                start = time.time()
+                start = time.monotonic()
                 data = barescan._recv_frame(s, 0.5, _len_prefixed)
-                elapsed = time.time() - start
+                elapsed = time.monotonic() - start
             finally:
                 s.close()
         self.assertEqual(data, b"\x00\x00\x00\x64")

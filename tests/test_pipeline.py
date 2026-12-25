@@ -113,17 +113,17 @@ class Pipeline(unittest.TestCase):
 
     def test_endless_stream_bounded(self):
         with FakeServer(endless) as srv:
-            start = time.time()
+            start = time.monotonic()
             r = run(srv, 19)
-            elapsed = time.time() - start
+            elapsed = time.monotonic() - start
         self.assertLess(elapsed, T + 2)
         self.assertLessEqual(len(r.raw), barescan.MAX_BANNER_BYTES)
 
     def test_tls_handshake_hangs(self):
         with FakeServer(silent) as srv:
-            start = time.time()
+            start = time.monotonic()
             r = run(srv, 443)
-            elapsed = time.time() - start
+            elapsed = time.monotonic() - start
         self.assertLess(elapsed, min(T + 1.5, 5.0) + 1 + 2 * max(0.5, T))
         self.assertEqual(r.service, "")
 
