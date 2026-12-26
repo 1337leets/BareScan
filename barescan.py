@@ -2898,6 +2898,80 @@ class Progress:
 
 
 # ------------------------
+# Target going silent mid-scan
+# ------------------------
+# Some networks block a destination after a burst of connects. From then on every connect times
+# out and every port would read as filtered. After a run of filtered ports, one connect to a port
+# that answered earlier tells a real filtered range from a target that stopped answering.
+SILENCE_RUN = 20
+
+
+class SilenceDetector:
+    """Sees finished results in completion order. Used from the main thread only."""
+
+    def __init__(self, run_limit: int = SILENCE_RUN) -> None:
+        self.run_limit = run_limit
+        self.canary_port: Optional[int] = None
+        self._canary_open = False
+        self.run_ports: List[int] = []
+        self.confirmed = False
+        self._checks = 0
+        self._after: Optional[int] = None
+
+    def note(self, rec: Dict[str, Any]) -> bool:
+        """Record one result. True when a canary check is due."""
+        if rec.get("proto") != "tcp":
+            return False
+        state = rec.get("state")
+        if state in ("open", "closed"):
+            # an open port is the better canary, it answers with a full handshake
+            if state == "open" or not self._canary_open:
+                self.canary_port = rec.get("port")
+                self._canary_open = state == "open"
+            self.run_ports = []
+            return False
+        if state != "filtered" or self.canary_port is None or self.confirmed:
+            return False
+        self.run_ports.append(rec.get("port"))
+        return len(self.run_ports) >= self.run_limit
+
+    def check(self, answered: bool, finished: int) -> None:
+        """Result of the canary connect. finished is how many tasks had finished by then."""
+        self._checks += 1
+        if answered:
+            # those ports really are filtered
+            self.run_ports = []
+        else:
+            self.confirmed = True
+            self._after = finished
+
+    def stats(self) -> Dict[str, Any]:
+        return {"checks": self._checks, "confirmed": self.confirmed, "canary_port": self.canary_port,
+                "after_finished": self._after}
+
+
+def canary_answers(ip: str, port: int, timeout: float) -> bool:
+    """One connect with the retry timeout. False only when it times out."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.settimeout(retry_timeout(timeout))
+        try:
+            err = s.connect_ex((ip, port))
+        except socket.timeout:
+            return False
+        except OSError as e:
+            err = e.errno if isinstance(e.errno, int) else None
+        except Exception:
+            err = None
+        return _connect_outcome(err) != "timeout"
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+# ------------------------
 # --deep budget for silent ports
 # ------------------------
 # Behind a SYN proxy or tarpit dozens of open ports send nothing at all, and trying every probe
