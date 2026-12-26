@@ -29,6 +29,7 @@ import errno
 import json
 import math
 import os
+import random
 import re
 import select
 import shutil
@@ -2908,6 +2909,77 @@ class Progress:
             return
         self._write("\r\x1b[K")
         self._shown = False
+
+
+# ------------------------
+# SYN proxy check before the scan
+# ------------------------
+# Some mobile carriers complete every TCP handshake themselves, so every port looks open and
+# none of them sends anything. Two random high ports on the target that both accept and stay
+# silent are a strong sign of that, because a real host almost never has them open.
+PROXY_CHECK_PORTS = 2
+PROXY_CHECK_RANGE = (40000, 65000)
+PROXY_DATA_WAIT = 0.5
+
+PROXY_WARNING = ("[!] Two random high ports on the target accepted a connection and sent nothing. "
+                 "The local network probably answers every TCP connection itself (SYN proxy), "
+                 "so open ports below may be fake. Try another network.")
+
+
+def pick_proxy_ports(scan_ports: List[int], n: int = PROXY_CHECK_PORTS,
+                     rng: Optional[random.Random] = None) -> List[int]:
+    """n distinct random ports in PROXY_CHECK_RANGE, outside the scan list when possible."""
+    rng = rng or random.Random()
+    lo, hi = PROXY_CHECK_RANGE
+    taken = set(scan_ports)
+    free = [p for p in range(lo, hi + 1) if p not in taken]
+    if len(free) < n:
+        free = list(range(lo, hi + 1))
+    return rng.sample(free, n)
+
+
+def _proxy_probe(ip: str, port: int, timeout: float) -> str:
+    """One connect: silent_open, data, closed or timeout."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        try:
+            err = s.connect_ex((ip, port))
+        except socket.timeout:
+            return "timeout"
+        except OSError as e:
+            err = e.errno if isinstance(e.errno, int) else None
+        if err != 0:
+            return "timeout" if _connect_outcome(err) == "timeout" else "closed"
+        try:
+            data = _recv_select_wait(s, PROXY_DATA_WAIT)
+        except (OSError, ValueError):
+            data = b""
+        return "data" if data else "silent_open"
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def proxy_check(ip: str, ports: List[int], timeout: float) -> Dict[str, Any]:
+    """Probe the ports in parallel. Suspected when every one accepted and stayed silent."""
+    results: List[str] = ["closed"] * len(ports)
+
+    def run(i: int, port: int) -> None:
+        try:
+            results[i] = _proxy_probe(ip, port, timeout)
+        except Exception:
+            results[i] = "closed"
+
+    threads = [threading.Thread(target=run, args=(i, p), daemon=True) for i, p in enumerate(ports)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    suspected = bool(ports) and all(r == "silent_open" for r in results)
+    return {"ports": list(ports), "results": results, "suspected": suspected}
 
 
 # ------------------------
