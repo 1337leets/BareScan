@@ -126,5 +126,35 @@ class CanaryTest(unittest.TestCase):
             self.assertFalse(barescan.canary_answers("127.0.0.1", 9, 0.5))
 
 
+class LimiterStopTest(unittest.TestCase):
+
+    def test_acquire_after_stop_raises(self):
+        lim = barescan.AdaptiveLimiter(4)
+        lim.stop()
+        with self.assertRaises(barescan.ScanStopped):
+            lim.acquire()
+
+    def test_waiter_wakes_with_stopped(self):
+        lim = barescan.AdaptiveLimiter(2, adaptive=False)
+        lim.acquire()
+        lim.acquire()
+        got = []
+
+        def waiter():
+            try:
+                lim.acquire()
+                got.append("acquired")
+            except barescan.ScanStopped:
+                got.append("stopped")
+        t = threading.Thread(target=waiter)
+        t.start()
+        time.sleep(0.1)
+        self.assertEqual(got, [])
+        lim.stop()
+        t.join(1.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(got, ["stopped"])
+
+
 if __name__ == "__main__":
     unittest.main()

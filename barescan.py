@@ -2529,6 +2529,10 @@ class _Round:
         self.stale = False      # issued before the last slowdown, so it says nothing about the new load
 
 
+class ScanStopped(Exception):
+    """Raised by AdaptiveLimiter.acquire() once the scan has been stopped."""
+
+
 class AdaptiveLimiter:
     """
     Limits how many connect() calls are in flight. The window grows while the
@@ -2564,6 +2568,7 @@ class AdaptiveLimiter:
         self._rounds: Dict[int, _Round] = {}
         self._next_id = 0
         self._issue_id = self._open_round()
+        self._stopped = False
 
     @property
     def window(self) -> int:
@@ -2576,8 +2581,10 @@ class AdaptiveLimiter:
     def acquire(self) -> int:
         """Wait for a free slot. Returns a ticket to hand back to release()."""
         with self._cond:
-            while self._in_flight >= self._window:
+            while self._in_flight >= self._window and not self._stopped:
                 self._cond.wait()
+            if self._stopped:
+                raise ScanStopped()
             self._in_flight += 1
             rid = self._issue_id
             rnd = self._rounds[rid]
@@ -2600,6 +2607,12 @@ class AdaptiveLimiter:
                     ticket = next((rid for rid in sorted(self._rounds)
                                    if self._rounds[rid].done < self._rounds[rid].issued), self._issue_id)
                 self._record(outcome, rtt, ticket)
+            self._cond.notify_all()
+
+    def stop(self) -> None:
+        """Wake every waiting worker with ScanStopped and refuse new slots."""
+        with self._cond:
+            self._stopped = True
             self._cond.notify_all()
 
     def stats(self) -> Dict[str, Any]:
