@@ -36,11 +36,23 @@ def flaky(first_only=(), always=(), first_all=False):
     return scan
 
 
-def closed_ports(n):
+_USED_PORTS = set()
+
+
+def closed_ports(n, exclude=()):
+    """Ports that were just free, never repeated within this module and never in exclude.
+
+    A port freed here can be handed out again by the kernel, so a test that also runs a
+    server passes its port as exclude and asks for closed ports while the server is up.
+    """
     out = []
-    for _ in range(n):
+    while len(out) < n:
         with FakeServer(silent) as srv:
-            out.append(srv.port)
+            port = srv.port
+        if port in _USED_PORTS or port in exclude:
+            continue
+        _USED_PORTS.add(port)
+        out.append(port)
     return out
 
 
@@ -65,8 +77,8 @@ def record(data, port):
 class FilteredRetryCli(unittest.TestCase):
 
     def test_recovered_port_is_probed(self):
-        closed = closed_ports(3)
         with FakeServer(banner(b"SSH-2.0-OpenSSH_9.6\r\n")) as srv:
+            closed = closed_ports(3, exclude={srv.port})
             out, data = run_main([srv.port] + closed, flaky(first_only={srv.port}), "--banner", "--fingerprint")
         self.assertIn(HEADER, out)
         self.assertLess(out.index(HEADER), out.index("--- Scan summary ---"))
@@ -119,8 +131,8 @@ class FilteredRetryCli(unittest.TestCase):
         self.assertIs(r["retried"], True)
 
     def test_disabled(self):
-        closed = closed_ports(3)
         with FakeServer(banner(b"SSH-2.0-x\r\n")) as srv:
+            closed = closed_ports(3, exclude={srv.port})
             out, data = run_main([srv.port] + closed, flaky(first_only={srv.port}), "--no-retry-filtered")
         self.assertNotIn(HEADER, out)
         r = record(data, srv.port)
@@ -129,16 +141,16 @@ class FilteredRetryCli(unittest.TestCase):
         self.assertNotIn("filtered_retry", data)
 
     def test_common_only_suffix(self):
-        closed = closed_ports(2)
         with FakeServer(banner(b"SSH-2.0-x\r\n")) as srv:
+            closed = closed_ports(2, exclude={srv.port})
             out, data = run_main([srv.port] + closed, flaky(first_all=True))
         self.assertNotIn(HEADER, out)
         self.assertEqual(data["filtered_retry"], {"retried": 0, "answered": 0, "common_only": True})
 
     def test_open_flag_prints_only_open(self):
-        closed = closed_ports(3)
-        gone = closed_ports(1)[0]
         with FakeServer(banner(b"SSH-2.0-x\r\n")) as srv:
+            closed = closed_ports(3, exclude={srv.port})
+            gone = closed_ports(1, exclude={srv.port})[0]
             out, data = run_main([srv.port, gone] + closed, flaky(first_only={srv.port}, always={gone}), "--open")
         block = out[out.index(HEADER):out.index("--- Scan summary ---")]
         self.assertTrue(any(str(srv.port) in ln for ln in block.splitlines() if ln.startswith("[")))
