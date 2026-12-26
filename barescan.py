@@ -31,9 +31,11 @@ import math
 import os
 import re
 import select
+import shutil
 import socket
 import ssl
 import struct
+import sys
 import dataclasses
 import threading
 import time
@@ -2845,6 +2847,46 @@ def retry_filtered(ip: str, ports: List[int], timeout: float, need_banner: bool,
 # Behind a SYN proxy or tarpit dozens of open ports send nothing at all, and trying every probe
 # on each of them costs hundreds of connections. Only the first few silent ports get the full
 # table. Ports that sent some bytes are not limited.
+class Progress:
+    """
+    One status line at the bottom of a terminal, rewritten in place with a
+    carriage return. Silent unless the stream is a terminal, so redirected
+    output never sees it. Used from the main thread only.
+    """
+
+    def __init__(self, stream: Any = None, enabled: Optional[bool] = None) -> None:
+        self.stream = stream if stream is not None else sys.stderr
+        if enabled is None:
+            try:
+                enabled = bool(self.stream.isatty())
+            except (AttributeError, ValueError, OSError):
+                enabled = False
+        self.enabled = enabled
+        self._shown = 0
+
+    def _write(self, text: str) -> None:
+        try:
+            self.stream.write(text)
+            self.stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def show(self, text: str) -> None:
+        if not self.enabled:
+            return
+        # one column less than the width, so the cursor never wraps to a new line
+        width = max(shutil.get_terminal_size((80, 24)).columns - 1, 1)
+        text = text[:width]
+        self._write("\r" + text + " " * max(self._shown - len(text), 0))
+        self._shown = len(text)
+
+    def clear(self) -> None:
+        if not self.enabled or not self._shown:
+            return
+        self._write("\r" + " " * self._shown + "\r")
+        self._shown = 0
+
+
 DEEP_SILENT_BUDGET = 8
 
 
