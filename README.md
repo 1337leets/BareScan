@@ -72,7 +72,7 @@ Because of this, scanning the same target from two different vantage points and 
 
 ```
 usage: barescan.py target [-p PORTS] [--udp] [--udp-only] [-t TIMEOUT] [-T THREADS] [--no-adaptive] [--probe-all]
-                         [--fingerprint] [--banner] [--raw] [--retries N] [--deep] [--no-retry-filtered] [--keep-going]
+                         [--fingerprint] [--banner] [--raw] [--retries N] [--deep] [--no-retry-filtered] [--keep-going] [--no-proxy-check]
                          [--open] [--json FILE] [--dns-domain DOMAIN]
 ```
 
@@ -90,6 +90,7 @@ Key flags:
 - `--probe-all` — keep probing every open port even when a tarpit or SYN proxy is suspected, and lift the `--deep` limit and short wait for silent ports.
 - `--no-retry-filtered` — do not retry filtered TCP ports once more at the end.
 - `--keep-going` — keep scanning when the target stops answering in the middle of a scan.
+- `--no-proxy-check` — skip the check for a local network that answers every TCP connection itself.
 - `--open` — print only open ports to console.
 - `--json` — save full output to specified JSON file.
 - `--dns-domain` — override domain used for UDP/53 queries.
@@ -119,6 +120,8 @@ A target that never answers at all is most likely behind a firewall that drops e
 ## Tarpit and SYN proxy detection
 
 Some firewalls complete the TCP handshake on every port and then never send anything. To a connect scan every port then looks open, and probing each of them costs a few seconds and two or three connections while finding nothing. BareScan keeps count while it scans. Once at least 20 open ports have been probed without a single byte coming back, at least 80 percent of the probed open ports were silent, and at least 30 percent of all finished ports look open, it decides that a tarpit or SYN proxy is likely. Probes that are already running at that moment still finish, and with many threads that can be a couple of hundred ports. Every open port that has not been probed yet is then reported after a single connection with the note `probing skipped (tarpit suspected)`, except the ports in `COMMON_PORTS`, so a real SSH or web server behind the proxy is still found. Because of this a port list no longer than the thread count is always probed in full. The open share condition keeps hosts that simply have many quiet ports, such as Windows RPC endpoints, from being flagged. A large range of forwarded ports that are open but silent can still be flagged, and the note and `--probe-all` make that easy to see and undo. A warning is printed once when this happens, the summary shows how many ports were skipped, and the JSON output has a `tarpit` key.
+
+Some mobile networks complete every TCP handshake themselves, whatever the destination and port, and then pass no data. To catch this before the first result, a TCP scan starts with one connection to each of two random target ports between 40000 and 65000 that are not in the port list. A real host almost never has both of them open, so when both accept the connection and send nothing within half a second, a warning says the local network probably answers every connection itself and that the open ports below may be fake. The scan then runs as usual, and the `syn_proxy` key in the JSON output shows the ports and what each one did. The check costs two connections and up to the timeout plus half a second at the start, and `--no-proxy-check` turns it off.
 
 ## Retry of filtered ports
 

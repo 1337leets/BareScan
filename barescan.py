@@ -3445,6 +3445,8 @@ def main() -> None:
                         "limit and short wait for silent ports (more connections, slower)")
     p.add_argument("--no-retry-filtered", action="store_true",
                    help="do not retry filtered TCP ports once more at the end")
+    p.add_argument("--no-proxy-check", action="store_true",
+                   help="skip the check for a local network that answers every TCP connection itself")
     p.add_argument("--keep-going", action="store_true",
                    help="keep scanning when the target stops answering mid-scan (default is to stop)")
     p.add_argument("--open", action="store_true", help="print only open ports")
@@ -3543,7 +3545,12 @@ def main() -> None:
         if note not in rec.get("note", ""):
             rec["note"] = f"{rec['note']}, {note}" if rec.get("note") else note
 
+    proxy_res: Optional[Dict[str, Any]] = None
     try:
+        if scan_tcp and not args.no_proxy_check:
+            proxy_res = proxy_check(ip, pick_proxy_ports(ports), args.timeout)
+            if proxy_res["suspected"]:
+                print(PROXY_WARNING)
         with concurrent.futures.ThreadPoolExecutor(max_workers=actual_threads) as ex:
             for proto, port in ordered_keys:
                 if proto == "tcp":
@@ -3770,6 +3777,8 @@ def main() -> None:
             out["filtered_retry"] = retry_stats
         if scan_tcp and deep_budget is not None:
             out["deep"] = deep_budget.stats()
+        if proxy_res is not None:
+            out["syn_proxy"] = proxy_res
         if silence is not None and silence.stats()["checks"] > 0:
             out["silence"] = dict(silence.stats(), not_scanned=not_scanned)
         try:
