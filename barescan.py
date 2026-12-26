@@ -2922,8 +2922,11 @@ SILENCE_RUN = 20
 class SilenceDetector:
     """Sees finished results in completion order. Used from the main thread only."""
 
-    def __init__(self, run_limit: int = SILENCE_RUN) -> None:
+    def __init__(self, run_limit: int = SILENCE_RUN, recover: bool = False) -> None:
         self.run_limit = run_limit
+        # with --keep-going an answer after a confirmed block means the block has lifted
+        self.recover = recover
+        self._lifted = 0
         self.canary_port: Optional[int] = None
         self._canary_open = False
         self.run_ports: List[int] = []
@@ -2936,6 +2939,12 @@ class SilenceDetector:
         if rec.get("proto") != "tcp":
             return False
         state = rec.get("state")
+        if state in ("open", "closed") and self.confirmed:
+            if self.recover:
+                self.confirmed = False
+                self._lifted += 1
+                self.run_ports = []
+            return False
         if state in ("open", "closed"):
             # an open port is the better canary, it answers with a full handshake
             if state == "open" or not self._canary_open:
@@ -2952,19 +2961,31 @@ class SilenceDetector:
         """Result of the canary connect. finished is how many tasks had finished by then."""
         self._checks += 1
         if answered:
-            # those ports really are filtered
+            # those ports really are filtered. Wait for a longer run before the next check, so a
+            # firewalled host with one open port does not get a canary every few ports
             self.run_ports = []
+            self.run_limit *= 2
         else:
             self.confirmed = True
             self._after = finished
 
     def stats(self) -> Dict[str, Any]:
         return {"checks": self._checks, "confirmed": self.confirmed, "canary_port": self.canary_port,
-                "after_finished": self._after}
+                "after_finished": self._after, "lifted": self._lifted}
 
 
-def canary_answers(ip: str, port: int, timeout: float) -> bool:
-    """One connect with the retry timeout. False only when it times out."""
+def canary_answers(ip: str, port: int, timeout: float, attempts: int = 2) -> bool:
+    """Up to attempts connects with the retry timeout. False only when every one times out,
+    so a single lost packet does not stop the scan."""
+    for i in range(max(1, attempts)):
+        if i:
+            time.sleep(0.5)
+        if _canary_once(ip, port, timeout):
+            return True
+    return False
+
+
+def _canary_once(ip: str, port: int, timeout: float) -> bool:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.settimeout(retry_timeout(timeout))
@@ -3427,7 +3448,7 @@ def main() -> None:
     actual_threads = min(args.threads, total_tasks) if total_tasks > 0 else 1
     progress = Progress()
     done_tasks = 0
-    silence = SilenceDetector() if scan_tcp else None
+    silence = SilenceDetector(recover=args.keep_going) if scan_tcp else None
     stop_event = threading.Event()
 
     def not_scanned_rec(proto: str, port: int) -> Dict[str, Any]:
@@ -3471,7 +3492,8 @@ def main() -> None:
                 results_map[key] = r
                 done_tasks += 1
 
-                if silence is not None and silence.confirmed and r.get("proto") == "tcp":
+                if silence is not None and silence.confirmed and r.get("proto") == "tcp" \
+                        and r.get("state") == "filtered":
                     mark_silent(r)
                 elif silence is not None and silence.note(r):
                     progress.clear()
@@ -3629,6 +3651,9 @@ def main() -> None:
         sst = silence.stats()
         print(f"Silence: target stopped answering after {sst['after_finished']} finished ports, "
               f"{not_scanned} not scanned (checked port {sst['canary_port']})")
+    elif silence is not None and silence.stats()["lifted"]:
+        print(f"Silence: target stopped answering for a while and answered again later "
+              f"(checked port {silence.stats()['canary_port']})")
     if scan_tcp and not args.no_adaptive:
         st = limiter.stats()
         print(f"Concurrency: min {st['min_window']}, max {st['max_window']}, slowdowns {st['slowdowns']}")

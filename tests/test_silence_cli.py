@@ -87,6 +87,15 @@ class SilenceCli(unittest.TestCase):
         last = [r for r in data["results"] if r["port"] == 60][0]
         self.assertEqual(last["note"], "target stopped answering")
 
+    def test_keep_going_block_lifts(self):
+        # ports 1-5 answer, 6-40 filtered (block), 41-45 answer again, 46-60 filtered
+        out, data = run_main(False, "--keep-going", scan=scan_fn(answering=list(range(1, 6)) + list(range(41, 46))))
+        self.assertIn("scanning the rest anyway", out)
+        self.assertFalse(data["silence"]["confirmed"])
+        self.assertEqual(data["silence"]["lifted"], 1)
+        self.assertIn(HEADER, out)
+        self.assertIn("answered again later", out)
+
     def test_all_filtered_no_silence_key(self):
         _, data = run_main(False, scan=scan_fn(answering=()), ports="1-30")
         self.assertNotIn("silence", data)

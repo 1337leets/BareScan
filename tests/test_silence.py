@@ -67,8 +67,8 @@ class SilenceDetectorTest(unittest.TestCase):
         d.check(True, 25)
         self.assertFalse(d.confirmed)
         self.assertEqual(d.run_ports, [])
-        got = feed(d, [tcp(200 + i, "filtered") for i in range(20)])
-        self.assertEqual(got, [False] * 19 + [True])
+        # the next check needs a longer run (see test_backoff_after_answered_check)
+        self.assertFalse(any(feed(d, [tcp(200 + i, "filtered") for i in range(20)])))
         self.assertEqual(d.stats()["checks"], 1)
 
     def test_check_silent_confirms(self):
@@ -76,8 +76,34 @@ class SilenceDetectorTest(unittest.TestCase):
         feed(d, [tcp(1, "closed")] + [tcp(100 + i, "filtered") for i in range(20)])
         d.check(False, 25)
         self.assertTrue(d.confirmed)
-        self.assertEqual(d.stats(), {"checks": 1, "confirmed": True, "canary_port": 1, "after_finished": 25})
+        self.assertEqual(d.stats(), {"checks": 1, "confirmed": True, "canary_port": 1, "after_finished": 25, "lifted": 0})
         self.assertFalse(any(feed(d, [tcp(300 + i, "filtered") for i in range(40)])))
+
+    def test_backoff_after_answered_check(self):
+        # a firewalled host with one open port must not get a canary every 20 ports
+        d = SilenceDetector()
+        feed(d, [tcp(22, "open")] + [tcp(100 + i, "filtered") for i in range(20)])
+        d.check(True, 21)
+        got = feed(d, [tcp(200 + i, "filtered") for i in range(40)])
+        self.assertEqual(got, [False] * 39 + [True])
+        d.check(True, 61)
+        got = feed(d, [tcp(300 + i, "filtered") for i in range(80)])
+        self.assertEqual(got, [False] * 79 + [True])
+
+    def test_answer_after_confirm_ignored_without_recover(self):
+        d = SilenceDetector()
+        feed(d, [tcp(1, "closed")] + [tcp(100 + i, "filtered") for i in range(20)])
+        d.check(False, 21)
+        d.note(tcp(5, "open"))
+        self.assertTrue(d.confirmed)
+
+    def test_recover_lifts_block(self):
+        d = SilenceDetector(recover=True)
+        feed(d, [tcp(1, "closed")] + [tcp(100 + i, "filtered") for i in range(20)])
+        d.check(False, 21)
+        self.assertFalse(d.note(tcp(5, "open")))
+        self.assertFalse(d.confirmed)
+        self.assertEqual(d.stats()["lifted"], 1)
 
 
 class CanaryTest(unittest.TestCase):
@@ -106,6 +132,28 @@ class CanaryTest(unittest.TestCase):
                 pass
         with mock.patch.object(barescan.socket, "socket", FakeSock):
             self.assertFalse(barescan.canary_answers("127.0.0.1", 9, 0.5))
+
+    def test_canary_tries_twice(self):
+        # one lost SYN must not decide the stop
+        results = [errno.ETIMEDOUT, 0]
+        calls = []
+
+        class FakeSock:
+            def __init__(self, *a, **k):
+                pass
+
+            def settimeout(self, t):
+                pass
+
+            def connect_ex(self, addr):
+                calls.append(addr)
+                return results[len(calls) - 1]
+
+            def close(self):
+                pass
+        with mock.patch.object(barescan.socket, "socket", FakeSock), mock.patch.object(barescan.time, "sleep"):
+            self.assertTrue(barescan.canary_answers("127.0.0.1", 9, 0.5))
+        self.assertEqual(len(calls), 2)
 
     def test_canary_timeout_exception_is_silent(self):
         import socket as _s
