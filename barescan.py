@@ -781,7 +781,8 @@ def parse_rdp_x224_cc(data: bytes) -> Dict[str, Any]:
 # and with --deep walk the rest of this table. Adding a service means adding a
 # row here, not another branch somewhere else.
 
-# With --deep, a port that sent nothing at all waits at most this long per probe
+# With --deep, a port that sent nothing at all waits this long for each answer
+# (a probe that reads twice, like mysql or the SMB fallback, can take twice that)
 DEEP_SILENT_WAIT = 0.5
 
 
