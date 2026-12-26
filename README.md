@@ -107,6 +107,8 @@ TCP open: 3, closed: 1, filtered: 1
 TCP responsive: 2, no-data: 1
 ```
 
+Results are printed in port order, so one slow port holds back the lines after it even when those ports have already finished. While that happens a status line such as `... 31/74 done, waiting for TCP 22` is shown at the bottom, and the retry block shows `... retry 5/28 done`. The line is written to stderr only when it is a terminal and is erased before the next result, so redirected output and the JSON file never contain it.
+
 ## Adaptive concurrency
 
 BareScan does not open 200 connections at once from the start. It begins with 16 connection attempts in flight. Every attempt belongs to the round in which it was started, and a round is judged only after all of its attempts have finished, so quick answers and slow timeouts are counted together. A round is at least 16 attempts. Until the first slowdown the number of attempts in flight doubles after every normal round, and after that it grows by one per round. It is halved when the share of timed out attempts rises clearly above what the last rounds showed, or when the target answers much more slowly than it did before. Running out of local sockets halves it at once and the affected port is tried again. Rounds that were already running when the number was halved are not used to judge the new pace. It never drops below 4, or below `--threads` if that is smaller, and never exceeds `--threads`.

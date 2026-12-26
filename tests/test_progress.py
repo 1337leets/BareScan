@@ -1,11 +1,14 @@
 """Progress line on a terminal while ordered output waits for a slow port."""
 
+import contextlib
 import io
 import os
+import sys
 import unittest
 from unittest import mock
 
 import barescan
+from tests.helpers import FakeServer, silent
 
 
 class Stream(io.StringIO):
@@ -77,6 +80,65 @@ class ProgressTest(unittest.TestCase):
         with mock.patch.object(barescan.shutil, "get_terminal_size", return_value=os.terminal_size((10, 20))):
             barescan.Progress(s, enabled=True).show("x" * 30)
         self.assertEqual(s.writes, ["\r" + "x" * 9])
+
+
+def closed_port():
+    with FakeServer(silent) as srv:
+        return srv.port
+
+
+class ProgressWiring(unittest.TestCase):
+
+    def test_retry_progress_calls(self):
+        ports = [closed_port() for _ in range(3)]
+        calls = []
+        barescan.retry_filtered("127.0.0.1", ports, 0.3, False, "127.0.0.1",
+                                progress=lambda d, n: calls.append((d, n)))
+        self.assertEqual(calls, [(1, 3), (2, 3), (3, 3)])
+
+    def run_main(self, tty):
+        err = Stream(tty=tty)
+        out = io.StringIO()
+        with FakeServer(silent) as srv:
+            ports = [srv.port, closed_port()]
+            argv = ["barescan.py", "127.0.0.1", "-p", f"{ports[0]},{ports[1]}", "-t", "0.5", "--banner"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stderr", err), \
+                    mock.patch.object(barescan.shutil, "get_terminal_size", return_value=os.terminal_size((80, 24))), \
+                    contextlib.redirect_stdout(out):
+                barescan.main()
+        return out.getvalue(), err, ports
+
+    def test_waiting_line_shown(self):
+        _, err, ports = self.run_main(True)
+        self.assertIn(f"1/2 done, waiting for TCP {ports[0]}", err.getvalue())
+
+    def test_cleared_at_end(self):
+        _, err, _ = self.run_main(True)
+        last = err.writes[-1]
+        self.assertTrue(last.startswith("\r") and last.endswith("\r"), err.writes)
+        self.assertEqual(last.strip(), "")
+
+    def test_stdout_clean(self):
+        out, _, _ = self.run_main(True)
+        self.assertNotIn("\r", out)
+
+    def test_no_line_when_nothing_held_back(self):
+        # ports finish in order, so no result ever waits for a slower one
+        import time as _t
+
+        def scan(ip, port, *a, **kw):
+            _t.sleep(0.2 if port == 2 else 0.0)
+            return {"proto": "tcp", "port": port, "service": "", "state": "closed", "banner": ""}
+        err = Stream(tty=True)
+        argv = ["barescan.py", "127.0.0.1", "-p", "1,2", "-t", "0.5", "--no-retry-filtered"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stderr", err), \
+                mock.patch.object(barescan, "tcp_scan_one", scan), contextlib.redirect_stdout(io.StringIO()):
+            barescan.main()
+        self.assertNotIn("waiting", err.getvalue())
+
+    def test_no_tty_no_progress(self):
+        _, err, _ = self.run_main(False)
+        self.assertNotIn(" done", err.getvalue())
 
 
 if __name__ == "__main__":

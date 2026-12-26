@@ -2794,7 +2794,8 @@ def retry_timeout(timeout: float) -> float:
 def retry_filtered(ip: str, ports: List[int], timeout: float, need_banner: bool, host_header: str,
                    deep: bool = False, tarpit: Optional["TarpitDetector"] = None,
                    results: Optional[Dict[int, Dict[str, Any]]] = None,
-                   deep_budget: Optional["DeepBudget"] = None) -> Dict[int, Dict[str, Any]]:
+                   deep_budget: Optional["DeepBudget"] = None,
+                   progress: Optional[Callable[[int, int], None]] = None) -> Dict[int, Dict[str, Any]]:
     """One more connect per port, a few at a time, with a longer timeout.
 
     Retried results feed neither the limiter nor the tarpit detector. A suspected tarpit still
@@ -2819,6 +2820,7 @@ def retry_filtered(ip: str, ports: List[int], timeout: float, need_banner: bool,
 
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(RETRY_THREADS, len(ports)))
     futs: Dict[Any, int] = {}
+    finished = 0
     try:
         futs = {ex.submit(one, p): p for p in ports}
         for fut in concurrent.futures.as_completed(futs):
@@ -2832,6 +2834,9 @@ def retry_filtered(ip: str, ports: List[int], timeout: float, need_banner: bool,
             if r.get("state") not in ("filtered", "error"):
                 r["note"] = f"{r['note']}, recovered on retry" if r.get("note") else "recovered on retry"
             out[port] = r
+            finished += 1
+            if progress is not None:
+                progress(finished, len(futs))
     except KeyboardInterrupt:
         for f in futs:
             f.cancel()
@@ -3320,6 +3325,8 @@ def main() -> None:
     all_banner_texts: List[str] = []
 
     actual_threads = min(args.threads, total_tasks) if total_tasks > 0 else 1
+    progress = Progress()
+    done_tasks = 0
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=actual_threads) as ex:
@@ -3339,6 +3346,7 @@ def main() -> None:
                 except Exception as e:
                     r = {"proto": key[0], "port": key[1], "service": COMMON_PORTS.get(key[1], ""), "state": "error", "_err": str(e), "banner": ""}
                 results_map[key] = r
+                done_tasks += 1
 
                 # flush ready results in order
                 while next_index < total_tasks:
@@ -3352,18 +3360,26 @@ def main() -> None:
                         continue
 
 
+                    progress.clear()
                     if tarpit is not None and tarpit.suspected and not tarpit_warned:
                         tarpit_warned = True
                         # probes already running when this was noticed still finish normally
                         print(f"[!] Tarpit suspected after {tarpit.stats()['after_probed_ports']} probed open ports, "
                               f"uncommon ports not probed yet will be skipped")
                     print(render_record(rec, args, clean_host, all_banner_texts))
+                # only when a finished result is actually held back by a slower port
+                if next_index < total_tasks and done_tasks > next_index:
+                    wp, wport = ordered_keys[next_index]
+                    progress.show(f"... {done_tasks}/{total_tasks} done, waiting for {wp.upper()} {wport}")
 
     except KeyboardInterrupt:
         interrupted = True
+        progress.clear()
         print("\n[!] Interrupted by user.")
     except Exception as e:
+        progress.clear()
         print(f"[!] Runtime error: {e}")
+    progress.clear()
 
     # one slower try for filtered TCP ports, printed as its own block
     if scan_tcp and not args.no_retry_filtered and not interrupted:
@@ -3375,9 +3391,12 @@ def main() -> None:
             retried: Dict[int, Dict[str, Any]] = {}
             try:
                 retry_filtered(ip, retry_ports, args.timeout, need_banner_flag, host_header,
-                               args.deep, tarpit, results=retried, deep_budget=deep_budget)
+                               args.deep, tarpit, results=retried, deep_budget=deep_budget,
+                               progress=lambda d, n: progress.show(f"... retry {d}/{n} done"))
             except KeyboardInterrupt:
+                progress.clear()
                 print("\n[!] Interrupted by user.")
+            progress.clear()
             for port in ports:
                 rec = retried.get(port)
                 if rec is None:
