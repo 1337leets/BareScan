@@ -781,6 +781,10 @@ def parse_rdp_x224_cc(data: bytes) -> Dict[str, Any]:
 # and with --deep walk the rest of this table. Adding a service means adding a
 # row here, not another branch somewhere else.
 
+# With --deep, a port that sent nothing at all waits at most this long per probe
+DEEP_SILENT_WAIT = 0.5
+
+
 @dataclass(frozen=True)
 class ProbeCtx:
     host_header: str
@@ -1669,9 +1673,10 @@ def _tls_session(sock: socket.socket, ctx: ProbeCtx, inner: Probe, res: ProbeRes
 
 def run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                dial: Callable[[], socket.socket], deep: bool = False,
-               deep_gate: Optional[Callable[[], bool]] = None) -> ProbeResult:
+               deep_gate: Optional[Callable[[], bool]] = None,
+               deep_wait: Optional[float] = None) -> ProbeResult:
     """Identify the service on an open TCP port (see _run_probes)."""
-    res = _run_probes(port, ctx, first_sock, dial, deep, deep_gate)
+    res = _run_probes(port, ctx, first_sock, dial, deep, deep_gate, deep_wait)
     if not res.service:
         # probe names the probe that identified the service, so nothing here
         res.probe = ""
@@ -1680,7 +1685,8 @@ def run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
 
 def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                 dial: Callable[[], socket.socket], deep: bool = False,
-                deep_gate: Optional[Callable[[], bool]] = None) -> ProbeResult:
+                deep_gate: Optional[Callable[[], bool]] = None,
+                deep_wait: Optional[float] = None) -> ProbeResult:
     """
     Identify the service on an open TCP port.
 
@@ -1690,7 +1696,8 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
     3. Send the port's priority probe on the same socket (HTTP GET on unknown ports).
     4. Nothing at all came back: try TLS on a new connection.
     5. With deep=True, try every remaining probe, one connection each. A port that
-       sent nothing at all asks deep_gate first and skips this step if it says no.
+       sent nothing at all asks deep_gate first and skips this step if it says no,
+       and waits at most deep_wait per probe (None keeps the full timeout).
 
     Default mode uses at most 3 connections. first_sock belongs to the caller,
     every socket dialled here is closed here.
@@ -1772,6 +1779,9 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
             res.deep_skipped = True
             return res
         if deep:
+            dctx = ctx
+            if deep_wait is not None and not res.raw:
+                dctx = dataclasses.replace(ctx, timeout=min(ctx.timeout, deep_wait))
             for p in PROBES:
                 if p.name in tried:
                     continue
@@ -1780,7 +1790,7 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                 except OSError:
                     break
                 try:
-                    r = _run_one(s, p, ctx)
+                    r = _run_one(s, p, dctx)
                 except (OSError, ValueError):
                     continue
                 if r.service:
@@ -1798,7 +1808,8 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
 
 def tcp_probe(ip: str, port: int, timeout: float, host_header: Optional[str] = None,
               existing_sock: Optional[socket.socket] = None, deep: bool = False,
-              deep_gate: Optional[Callable[[], bool]] = None) -> ProbeResult:
+              deep_gate: Optional[Callable[[], bool]] = None,
+              deep_wait: Optional[float] = None) -> ProbeResult:
     """
     Run the probe pipeline against ip:port. If existing_sock is given it is used
     as the first connection and stays open (the caller owns it). Otherwise a
@@ -1820,7 +1831,7 @@ def tcp_probe(ip: str, port: int, timeout: float, host_header: Optional[str] = N
             first.settimeout(sock_timeout)
         except OSError:
             pass
-        return run_probes(port, ctx, first, dial, deep=deep, deep_gate=deep_gate)
+        return run_probes(port, ctx, first, dial, deep=deep, deep_gate=deep_gate, deep_wait=deep_wait)
     except Exception:
         return ProbeResult()
     finally:
