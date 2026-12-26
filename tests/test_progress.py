@@ -82,6 +82,19 @@ class ProgressTest(unittest.TestCase):
             barescan.Progress(s, enabled=True).show("x" * 30)
         self.assertEqual(s.writes, ["\r" + "x" * 9])
 
+    def test_width_from_own_stream(self):
+        # stdout redirected (shutil falls back to 80 columns), stderr is a 10 column terminal
+        s = Stream()
+        s.fileno = lambda: 99
+
+        def size(fd):
+            if fd == 99:
+                return os.terminal_size((10, 24))
+            raise OSError
+        with mock.patch.object(barescan.os, "get_terminal_size", side_effect=size):
+            barescan.Progress(s, enabled=True).show("x" * 30)
+        self.assertEqual(s.writes, ["\r" + "x" * 9])
+
 
 def closed_port():
     with FakeServer(silent) as srv:

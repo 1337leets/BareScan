@@ -2880,7 +2880,12 @@ class Progress:
         if not self.enabled:
             return
         # one column less than the width, so the cursor never wraps to a new line
-        width = max(shutil.get_terminal_size((80, 24)).columns - 1, 1)
+        try:
+            # the line goes to this stream, which may be a terminal while stdout is redirected
+            cols = os.get_terminal_size(self.stream.fileno()).columns
+        except (AttributeError, ValueError, OSError):
+            cols = shutil.get_terminal_size((80, 24)).columns
+        width = max(cols - 1, 1)
         text = text[:width]
         self._write("\r" + text + " " * max(self._shown - len(text), 0))
         self._shown = len(text)
