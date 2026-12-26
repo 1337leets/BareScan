@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -97,16 +98,19 @@ class ProgressWiring(unittest.TestCase):
         self.assertEqual(calls, [(1, 3), (2, 3), (3, 3)])
 
     def run_main(self, tty):
+        # port 1 is slow and port 2 answers at once, so port 2's line is held back
+        def scan(ip, port, *a, **kw):
+            time.sleep(0.3 if port == 1 else 0.0)
+            return {"proto": "tcp", "port": port, "service": "", "state": "closed", "banner": ""}
         err = Stream(tty=tty)
         out = io.StringIO()
-        with FakeServer(silent) as srv:
-            ports = [srv.port, closed_port()]
-            argv = ["barescan.py", "127.0.0.1", "-p", f"{ports[0]},{ports[1]}", "-t", "0.5", "--banner"]
-            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stderr", err), \
-                    mock.patch.object(barescan.shutil, "get_terminal_size", return_value=os.terminal_size((80, 24))), \
-                    contextlib.redirect_stdout(out):
-                barescan.main()
-        return out.getvalue(), err, ports
+        argv = ["barescan.py", "127.0.0.1", "-p", "1,2", "-t", "0.5", "--no-retry-filtered"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stderr", err), \
+                mock.patch.object(barescan, "tcp_scan_one", scan), \
+                mock.patch.object(barescan.shutil, "get_terminal_size", return_value=os.terminal_size((80, 24))), \
+                contextlib.redirect_stdout(out):
+            barescan.main()
+        return out.getvalue(), err, [1, 2]
 
     def test_waiting_line_shown(self):
         _, err, ports = self.run_main(True)
@@ -124,10 +128,8 @@ class ProgressWiring(unittest.TestCase):
 
     def test_no_line_when_nothing_held_back(self):
         # ports finish in order, so no result ever waits for a slower one
-        import time as _t
-
         def scan(ip, port, *a, **kw):
-            _t.sleep(0.2 if port == 2 else 0.0)
+            time.sleep(0.2 if port == 2 else 0.0)
             return {"proto": "tcp", "port": port, "service": "", "state": "closed", "banner": ""}
         err = Stream(tty=True)
         argv = ["barescan.py", "127.0.0.1", "-p", "1,2", "-t", "0.5", "--no-retry-filtered"]
