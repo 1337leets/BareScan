@@ -72,7 +72,7 @@ Because of this, scanning the same target from two different vantage points and 
 
 ```
 usage: barescan.py target [-p PORTS] [--udp] [--udp-only] [-t TIMEOUT] [-T THREADS] [--no-adaptive] [--probe-all]
-                         [--fingerprint] [--banner] [--raw] [--retries N] [--deep] [--no-retry-filtered]
+                         [--fingerprint] [--banner] [--raw] [--retries N] [--deep] [--no-retry-filtered] [--keep-going]
                          [--open] [--json FILE] [--dns-domain DOMAIN]
 ```
 
@@ -89,6 +89,7 @@ Key flags:
 - `--deep` — try every probe on ports that stay unidentified. Uses one extra connection per probe and turns probing on by itself. Ports that send nothing at all get this only for the first 8 of them, and wait about half a second for each answer.
 - `--probe-all` — keep probing every open port even when a tarpit or SYN proxy is suspected, and lift the `--deep` limit and short wait for silent ports.
 - `--no-retry-filtered` — do not retry filtered TCP ports once more at the end.
+- `--keep-going` — keep scanning when the target stops answering in the middle of a scan.
 - `--open` — print only open ports to console.
 - `--json` — save full output to specified JSON file.
 - `--dns-domain` — override domain used for UDP/53 queries.
@@ -122,6 +123,10 @@ Some firewalls complete the TCP handshake on every port and then never send anyt
 ## Retry of filtered ports
 
 A port is reported as filtered when nothing came back before the timeout. On a busy or lossy link that can simply mean one packet was lost, and an immediate retry at the same speed often runs into the same congestion. After the main scan BareScan therefore tries the filtered TCP ports once more, at most 8 at a time and with twice the timeout up to 10 seconds. A longer timeout that was set by hand is kept as it is. At most 256 ports are retried, and common ports go first. When more than half of the finished ports are filtered, a firewall is most likely dropping everything, so only filtered ports from `COMMON_PORTS` get another connection and the count line says `(common ports only)`. When no TCP port answered at all the host is probably down or fully firewalled, and nothing is retried. Ports that answer are probed as usual, with the same tarpit rule as the main scan, and printed in a separate block after the main output with the note `recovered on retry`, so such a port can show up twice on screen, first as filtered and then with its final state. The summary counts and the JSON records show the final state, every retried record has `retried` set to true, and the JSON output has a `filtered_retry` key with the counts. UDP ports are not retried. `--no-retry-filtered` turns the retry off.
+
+## Target that stops answering
+
+Some networks block a destination for a while after a burst of connects. From then on every connect times out, so every remaining port would be reported as filtered while the scan keeps sending connects into the block. BareScan watches for this. Once at least one TCP port has answered, open or closed, and the next 20 TCP ports to finish all come back filtered, it opens one connection to a port that answered before, an open one if there is one. If that port still answers, the filtered ports are taken as real and the scan goes on. If it times out too, the target is taken to have stopped answering. A warning is printed, the scan stops, and the ports that were never tried are left out of the console output and listed in the JSON with the state `not_scanned`. The filtered ports from that run and any that finish afterwards get the note `target stopped answering`, the retry of filtered ports is skipped, and the summary and the `silence` key in the JSON output say how many ports were not scanned. With `--keep-going` the detection and the notes stay the same but the scan runs to the end. A target that never answers at all is not covered, because there is no earlier port to check against. UDP results do not count, because a silent UDP port is normal.
 
 ## How probing works
 

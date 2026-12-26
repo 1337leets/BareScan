@@ -3352,6 +3352,8 @@ def main() -> None:
                         "limit and short wait for silent ports (more connections, slower)")
     p.add_argument("--no-retry-filtered", action="store_true",
                    help="do not retry filtered TCP ports once more at the end")
+    p.add_argument("--keep-going", action="store_true",
+                   help="keep scanning when the target stops answering mid-scan (default is to stop)")
     p.add_argument("--open", action="store_true", help="print only open ports")
     p.add_argument("--json", help="write results to JSON file")
     p.add_argument("--dns-domain", default=None, help="custom domain used for UDP/53 queries (overrides using target if specified)")
@@ -3425,26 +3427,66 @@ def main() -> None:
     actual_threads = min(args.threads, total_tasks) if total_tasks > 0 else 1
     progress = Progress()
     done_tasks = 0
+    silence = SilenceDetector() if scan_tcp else None
+    stop_event = threading.Event()
+
+    def not_scanned_rec(proto: str, port: int) -> Dict[str, Any]:
+        return {"proto": proto, "port": port, "service": COMMON_PORTS.get(port, ""), "state": "not_scanned",
+                "banner": "", "note": "not scanned (target stopped answering)"}
+
+    def guarded(fn: Callable[..., Dict[str, Any]], proto: str, port: int, *a: Any) -> Dict[str, Any]:
+        # tasks that start after a confirmed stop, or that were waiting for a limiter slot, never connect
+        if stop_event.is_set():
+            return not_scanned_rec(proto, port)
+        try:
+            return fn(*a)
+        except ScanStopped:
+            return not_scanned_rec(proto, port)
+
+    def mark_silent(rec: Optional[Dict[str, Any]]) -> None:
+        if rec is None or rec.get("state") != "filtered":
+            return
+        note = "target stopped answering"
+        if note not in rec.get("note", ""):
+            rec["note"] = f"{rec['note']}, {note}" if rec.get("note") else note
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=actual_threads) as ex:
             for proto, port in ordered_keys:
                 if proto == "tcp":
-                    fut = ex.submit(tcp_scan_one, ip, port, args.timeout, args.retries, need_banner_flag, host_header, args.deep,
-                                    limiter, tarpit, deep_budget)
+                    fut = ex.submit(guarded, tcp_scan_one, proto, port, ip, port, args.timeout, args.retries,
+                                    need_banner_flag, host_header, args.deep, limiter, tarpit, deep_budget)
                 else:
-                    fut = ex.submit(udp_scan_one, ip, port, args.timeout, domain_for_query, need_banner_flag)
+                    fut = ex.submit(guarded, udp_scan_one, proto, port, ip, port, args.timeout, domain_for_query,
+                                    need_banner_flag)
                 future_to_key[fut] = (proto, port)
 
             next_index = 0
             for fut in concurrent.futures.as_completed(future_to_key):
                 key = future_to_key[fut]
                 try:
-                    r = fut.result()
+                    r = not_scanned_rec(*key) if fut.cancelled() else fut.result()
                 except Exception as e:
                     r = {"proto": key[0], "port": key[1], "service": COMMON_PORTS.get(key[1], ""), "state": "error", "_err": str(e), "banner": ""}
                 results_map[key] = r
                 done_tasks += 1
+
+                if silence is not None and silence.confirmed and r.get("proto") == "tcp":
+                    mark_silent(r)
+                elif silence is not None and silence.note(r):
+                    progress.clear()
+                    silence.check(canary_answers(ip, silence.canary_port, args.timeout), done_tasks)
+                    if silence.confirmed:
+                        for run_port in silence.run_ports:
+                            mark_silent(results_map.get(("tcp", run_port)))
+                        what = ("scanning the rest anyway" if args.keep_going
+                                else "stopping. Use --keep-going to scan the rest anyway")
+                        print(f"[!] Target stopped answering (port {silence.canary_port} no longer answers), {what}")
+                        if not args.keep_going:
+                            stop_event.set()
+                            limiter.stop()
+                            for f in future_to_key:
+                                f.cancel()
 
                 # flush ready results in order
                 while next_index < total_tasks:
@@ -3454,6 +3496,9 @@ def main() -> None:
                     rec = results_map[k]
                     next_index += 1
 
+                    if rec.get("state") == "not_scanned":
+                        # counted in the summary, listed in JSON, not printed one by one
+                        continue
                     if args.open and rec.get("state") != "open":
                         continue
 
@@ -3480,7 +3525,9 @@ def main() -> None:
     progress.clear()
 
     # one slower try for filtered TCP ports, printed as its own block
-    if scan_tcp and not args.no_retry_filtered and not interrupted:
+    # retrying ports of a target that stopped answering only adds load
+    silence_confirmed = silence is not None and silence.confirmed
+    if scan_tcp and not args.no_retry_filtered and not interrupted and not silence_confirmed:
         tcp_results = [results_map[k] for k in ordered_keys if k[0] == "tcp" and results_map[k] is not None]
         retry_ports, common_only = pick_filtered_retry(tcp_results)
         answered = 0
@@ -3577,6 +3624,11 @@ def main() -> None:
         print(f"Tarpit: probing skipped on {tarpit.stats()['skipped']} open ports")
     if deep_budget is not None and scan_tcp and deep_budget.stats()["skipped"] > 0:
         print(f"Deep: skipped on {deep_budget.stats()['skipped']} silent ports (budget {deep_budget.limit})")
+    not_scanned = sum(1 for r in results_map.values() if r and r.get("state") == "not_scanned")
+    if silence_confirmed:
+        sst = silence.stats()
+        print(f"Silence: target stopped answering after {sst['after_finished']} finished ports, "
+              f"{not_scanned} not scanned (checked port {sst['canary_port']})")
     if scan_tcp and not args.no_adaptive:
         st = limiter.stats()
         print(f"Concurrency: min {st['min_window']}, max {st['max_window']}, slowdowns {st['slowdowns']}")
@@ -3621,6 +3673,8 @@ def main() -> None:
             out["filtered_retry"] = retry_stats
         if scan_tcp and deep_budget is not None:
             out["deep"] = deep_budget.stats()
+        if silence is not None and silence.stats()["checks"] > 0:
+            out["silence"] = dict(silence.stats(), not_scanned=not_scanned)
         try:
             with open(args.json, "w", encoding="utf-8") as f:
                 json.dump(out, f, ensure_ascii=False, indent=2)
