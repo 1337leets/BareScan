@@ -2847,11 +2847,8 @@ def retry_filtered(ip: str, ports: List[int], timeout: float, need_banner: bool,
 
 
 # ------------------------
-# --deep budget for silent ports
+# Progress line
 # ------------------------
-# Behind a SYN proxy or tarpit dozens of open ports send nothing at all, and trying every probe
-# on each of them costs hundreds of connections. Only the first few silent ports get the full
-# table. Ports that sent some bytes are not limited.
 class Progress:
     """
     One status line at the bottom of a terminal, rewritten in place with a
@@ -2867,7 +2864,7 @@ class Progress:
             except (AttributeError, ValueError, OSError):
                 enabled = False
         self.enabled = enabled
-        self._shown = 0
+        self._shown = False
 
     def _write(self, text: str) -> None:
         try:
@@ -2884,19 +2881,28 @@ class Progress:
             # the line goes to this stream, which may be a terminal while stdout is redirected
             cols = os.get_terminal_size(self.stream.fileno()).columns
         except (AttributeError, ValueError, OSError):
+            cols = 0
+        if cols <= 0:
             cols = shutil.get_terminal_size((80, 24)).columns
         width = max(cols - 1, 1)
-        text = text[:width]
-        self._write("\r" + text + " " * max(self._shown - len(text), 0))
-        self._shown = len(text)
+        # ESC [ K erases to the end of the row, so a longer old line, a narrower
+        # terminal after rotation or an echoed ^C leaves nothing behind
+        self._write("\r" + text[:width] + "\x1b[K")
+        self._shown = True
 
     def clear(self) -> None:
         if not self.enabled or not self._shown:
             return
-        self._write("\r" + " " * self._shown + "\r")
-        self._shown = 0
+        self._write("\r\x1b[K")
+        self._shown = False
 
 
+# ------------------------
+# --deep budget for silent ports
+# ------------------------
+# Behind a SYN proxy or tarpit dozens of open ports send nothing at all, and trying every probe
+# on each of them costs hundreds of connections. Only the first few silent ports get the full
+# table. Ports that sent some bytes are not limited.
 DEEP_SILENT_BUDGET = 8
 
 

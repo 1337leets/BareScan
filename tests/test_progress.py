@@ -38,24 +38,33 @@ class ProgressTest(unittest.TestCase):
     def test_show_writes_cr(self):
         s = Stream()
         barescan.Progress(s, enabled=True).show("abc")
-        self.assertEqual(s.writes, ["\rabc"])
+        self.assertEqual(s.writes, ["\rabc\x1b[K"])
 
     def test_shorter_text_padded(self):
         s = Stream()
         p = barescan.Progress(s, enabled=True)
         p.show("abcd")
         p.show("ab")
-        self.assertEqual(s.writes[-1], "\rab  ")
+        self.assertEqual(s.writes[-1], "\rab\x1b[K")
 
     def test_clear_once(self):
         s = Stream()
         p = barescan.Progress(s, enabled=True)
         p.show("abc")
         p.clear()
-        self.assertEqual(s.writes[-1], "\r   \r")
+        self.assertEqual(s.writes[-1], "\r\x1b[K")
         n = len(s.writes)
         p.clear()
         self.assertEqual(len(s.writes), n)
+
+    def test_erase_after_wider_text(self):
+        # a narrower terminal or an echoed ^C must not leave old characters behind
+        s = Stream()
+        p = barescan.Progress(s, enabled=True)
+        p.show("a" * 50)
+        p.show("b")
+        p.clear()
+        self.assertEqual(s.writes[1:], ["\rb\x1b[K", "\r\x1b[K"])
 
     def test_disabled_silent(self):
         s = Stream(tty=True)
@@ -74,13 +83,13 @@ class ProgressTest(unittest.TestCase):
     def test_default_enabled_on_tty(self):
         s = Stream(tty=True)
         barescan.Progress(s).show("abc")
-        self.assertEqual(s.getvalue(), "\rabc")
+        self.assertEqual(s.getvalue(), "\rabc\x1b[K")
 
     def test_cut_to_width(self):
         s = Stream()
         with mock.patch.object(barescan.shutil, "get_terminal_size", return_value=os.terminal_size((10, 20))):
             barescan.Progress(s, enabled=True).show("x" * 30)
-        self.assertEqual(s.writes, ["\r" + "x" * 9])
+        self.assertEqual(s.writes, ["\r" + "x" * 9 + "\x1b[K"])
 
     def test_width_from_own_stream(self):
         # stdout redirected (shutil falls back to 80 columns), stderr is a 10 column terminal
@@ -93,7 +102,15 @@ class ProgressTest(unittest.TestCase):
             raise OSError
         with mock.patch.object(barescan.os, "get_terminal_size", side_effect=size):
             barescan.Progress(s, enabled=True).show("x" * 30)
-        self.assertEqual(s.writes, ["\r" + "x" * 9])
+        self.assertEqual(s.writes, ["\r" + "x" * 9 + "\x1b[K"])
+
+    def test_zero_width_falls_back(self):
+        # some ptys report 0 columns, which must not cut the line to nothing
+        s = Stream()
+        s.fileno = lambda: 99
+        with mock.patch.object(barescan.os, "get_terminal_size", return_value=os.terminal_size((0, 0))):
+            barescan.Progress(s, enabled=True).show("abc")
+        self.assertEqual(s.writes, ["\rabc\x1b[K"])
 
 
 def closed_port():
@@ -132,8 +149,7 @@ class ProgressWiring(unittest.TestCase):
     def test_cleared_at_end(self):
         _, err, _ = self.run_main(True)
         last = err.writes[-1]
-        self.assertTrue(last.startswith("\r") and last.endswith("\r"), err.writes)
-        self.assertEqual(last.strip(), "")
+        self.assertEqual(last, "\r\x1b[K", err.writes)
 
     def test_stdout_clean(self):
         out, _, _ = self.run_main(True)
@@ -153,7 +169,7 @@ class ProgressWiring(unittest.TestCase):
 
     def test_no_tty_no_progress(self):
         _, err, _ = self.run_main(False)
-        self.assertNotIn(" done", err.getvalue())
+        self.assertEqual(err.getvalue(), "")
 
 
 if __name__ == "__main__":
