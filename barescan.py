@@ -2959,9 +2959,14 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
                 try:
                     # The open socket becomes the pipeline's first connection
                     gate = None
+                    wait = None
                     if deep and deep_budget is not None:
                         gate = lambda: deep_budget.take(tarpit is not None and tarpit.suspected)
-                    res = tcp_probe(ip, port, timeout, host_header, existing_sock=s, deep=deep, deep_gate=gate)
+                        # --probe-all disables the budget and keeps the full wait too
+                        if deep_budget.enabled:
+                            wait = DEEP_SILENT_WAIT
+                    res = tcp_probe(ip, port, timeout, host_header, existing_sock=s, deep=deep,
+                                    deep_gate=gate, deep_wait=wait)
                     if res.deep_skipped:
                         r["note"] = "deep skipped (many silent ports)"
                     r["banner"] = res.text[:4000]
@@ -3195,10 +3200,10 @@ def main() -> None:
     p.add_argument("--retries", type=int, default=1, help="connect retries")
     p.add_argument("--deep", action="store_true",
                    help="try every probe on ports that stay unidentified, completely silent ports only for the first "
-                        f"{DEEP_SILENT_BUDGET} (more connections)")
+                        f"{DEEP_SILENT_BUDGET} and with a short wait per probe (more connections)")
     p.add_argument("--probe-all", action="store_true",
                    help="probe every open port even when a tarpit or SYN proxy is suspected, and lift the --deep "
-                        "limit for silent ports (more connections)")
+                        "limit and short wait for silent ports (more connections, slower)")
     p.add_argument("--no-retry-filtered", action="store_true",
                    help="do not retry filtered TCP ports once more at the end")
     p.add_argument("--open", action="store_true", help="print only open ports")

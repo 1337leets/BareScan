@@ -60,5 +60,31 @@ class DeepWaitPipeline(unittest.TestCase):
         self.assertLess(extra, 14.0)
 
 
+class DeepWaitScanOne(unittest.TestCase):
+
+    def wait_passed(self, deep, budget):
+        got = {}
+
+        def fake_tcp_probe(*a, **k):
+            got.update(k)
+            return barescan.ProbeResult()
+
+        with mock.patch.object(barescan, "tcp_probe", fake_tcp_probe):
+            with FakeServer(silent) as srv:
+                barescan.tcp_scan_one("127.0.0.1", srv.port, 1.0, 1, True, "127.0.0.1",
+                                      deep=deep, deep_budget=budget)
+        self.assertIn("deep_wait", got)
+        return got["deep_wait"]
+
+    def test_budget_enabled_caps(self):
+        self.assertEqual(self.wait_passed(True, barescan.DeepBudget()), 0.5)
+
+    def test_probe_all_full_wait(self):
+        self.assertIsNone(self.wait_passed(True, barescan.DeepBudget(enabled=False)))
+
+    def test_no_deep_no_cap(self):
+        self.assertIsNone(self.wait_passed(False, None))
+
+
 if __name__ == "__main__":
     unittest.main()
