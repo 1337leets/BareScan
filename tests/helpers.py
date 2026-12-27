@@ -548,3 +548,35 @@ def amqp_connection_start(entries) -> bytes:
     payload = (struct.pack(">HHBB", 10, 10, 0, 9) + amqp_table(entries)
                + amqp_longstr(b"PLAIN AMQPLAIN") + amqp_longstr(b"en_US"))
     return struct.pack(">BHI", 1, 0, len(payload)) + payload + b"\xce"
+
+
+def bson(pairs) -> bytes:
+    """Tiny BSON encoder for tests: str, int (int32), float, bool, dict values."""
+    body = b""
+    for k, v in pairs:
+        key = k.encode() + b"\x00"
+        if isinstance(v, bool):
+            body += b"\x08" + key + (b"\x01" if v else b"\x00")
+        elif isinstance(v, int):
+            body += b"\x10" + key + struct.pack("<i", v)
+        elif isinstance(v, float):
+            body += b"\x01" + key + struct.pack("<d", v)
+        elif isinstance(v, str):
+            raw = v.encode() + b"\x00"
+            body += b"\x02" + key + struct.pack("<i", len(raw)) + raw
+        elif isinstance(v, dict):
+            body += b"\x03" + key + bson(list(v.items()))
+    return struct.pack("<i", len(body) + 5) + body + b"\x00"
+
+
+def mongo_reply(doc_pairs, response_to: int) -> bytes:
+    """OP_MSG reply with one kind-0 section."""
+    msg = struct.pack("<I", 0) + b"\x00" + bson(doc_pairs)
+    return struct.pack("<iiii", 16 + len(msg), 7, response_to, 2013) + msg
+
+
+def mongo_server(doc_pairs, response_to: Optional[int] = None):
+    def reply(req):
+        rid = struct.unpack("<i", req[4:8])[0] if response_to is None else response_to
+        return mongo_reply(doc_pairs, rid)
+    return recorder(reply)

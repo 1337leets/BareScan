@@ -850,6 +850,8 @@ def match_banner(raw: bytes) -> str:
 
     text = raw[:4096].decode("latin-1")
     lower = text.lower()
+    if "trying to access mongodb over http" in lower:
+        return "MongoDB"
     if text.startswith(("HTTP/1.", "HTTP/2")):
         return "HTTP"
     if text.startswith("SIP/2.0"):
@@ -1651,6 +1653,88 @@ def _handle_amqp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return _parse_amqp(_recv_frame(sock, max(0.5, ctx.timeout), _amqp_frame_len))
 
 
+# ------------------------
+# MongoDB: buildInfo over OP_MSG (wire protocol, BSON)
+# ------------------------
+
+_MONGO_REQUEST_ID = 0x42530001
+_BSON_FIXED = {0x01: 8, 0x07: 12, 0x08: 1, 0x09: 8, 0x0A: 0, 0x10: 4, 0x11: 8, 0x12: 8, 0x13: 16}
+
+
+def _bson_doc(pairs: List[Tuple[str, Union[str, int]]]) -> bytes:
+    body = b""
+    for k, v in pairs:
+        key = k.encode() + b"\x00"
+        if isinstance(v, int):
+            body += b"\x10" + key + struct.pack("<i", v)
+        else:
+            raw = v.encode() + b"\x00"
+            body += b"\x02" + key + struct.pack("<i", len(raw)) + raw
+    return struct.pack("<i", len(body) + 5) + body + b"\x00"
+
+
+def _bson_top_strings(doc: bytes) -> Dict[str, str]:
+    """Top-level string fields of a BSON document. Stops at a type it cannot size."""
+    out: Dict[str, str] = {}
+    pos = 4
+    try:
+        while pos < len(doc):
+            kind = doc[pos]
+            if kind == 0:
+                break
+            end = doc.index(b"\x00", pos + 1)
+            name = doc[pos + 1:end].decode("latin-1")
+            pos = end + 1
+            if kind == 0x02:
+                ln = struct.unpack("<i", doc[pos:pos + 4])[0]
+                value = doc[pos + 4:pos + 4 + ln]
+                if ln < 1 or len(value) < ln:
+                    break
+                out[name] = value[:-1].decode("utf-8", "replace")
+                pos += 4 + ln
+            elif kind in (0x03, 0x04, 0x05):
+                ln = struct.unpack("<i", doc[pos:pos + 4])[0]
+                if ln < (0 if kind == 0x05 else 5):
+                    break
+                pos += ln + (5 if kind == 0x05 else 0)
+            elif kind in _BSON_FIXED:
+                pos += _BSON_FIXED[kind]
+            else:
+                break
+    except (IndexError, ValueError, struct.error):
+        pass
+    return out
+
+
+def _mongo_request() -> bytes:
+    msg = struct.pack("<I", 0) + b"\x00" + _bson_doc([("buildInfo", 1), ("$db", "admin")])
+    return struct.pack("<iiii", 16 + len(msg), _MONGO_REQUEST_ID, 0, 2013) + msg
+
+
+def _mongo_len(buf: bytes) -> Optional[int]:
+    return struct.unpack("<i", buf[:4])[0] if len(buf) >= 4 else None
+
+
+def _parse_mongodb(raw: bytes) -> ProbeResult:
+    if len(raw) < 21:
+        return ProbeResult(text=_preview(raw), raw=raw)
+    _, _, response_to, opcode = struct.unpack("<iiii", raw[:16])
+    if response_to != _MONGO_REQUEST_ID or opcode != 2013 or raw[20] != 0:
+        return ProbeResult(text=_preview(raw), raw=raw)
+    version = _bson_top_strings(raw[21:]).get("version", "")
+    text = f"MongoDB {version}" if version else "MongoDB"
+    return ProbeResult(service="MongoDB", text=text, raw=raw,
+                       fp={"fp_service": "MongoDB", "fp_product": "MongoDB", "fp_version": version})
+
+
+def _handle_mongodb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(_mongo_request())
+    except OSError:
+        return ProbeResult()
+    return _parse_mongodb(_recv_frame(sock, max(0.5, ctx.timeout), _mongo_len))
+
+
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
     Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443), match_banner),
@@ -1674,6 +1758,7 @@ PROBES: List[Probe] = [
     Probe("memcached-version", None, (11211,), match_banner, handler=_handle_memcached),
     Probe("rtsp-options", None, (554,), match_banner, handler=_handle_rtsp),
     Probe("amqp-header", None, (5672,), match_banner, handler=_handle_amqp),
+    Probe("mongodb-buildinfo", None, (27017,), match_banner, handler=_handle_mongodb),
 ]
 
 _PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}
