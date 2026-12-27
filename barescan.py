@@ -54,7 +54,9 @@ COMMON_PORTS = {
     993: "IMAPS", 995: "POP3S", 1433: "MSSQL", 1521: "Oracle",
     2049: "NFS", 3306: "MySQL", 3389: "RDP", 5060: "SIP",
     5432: "Postgres", 5900: "VNC", 6379: "Redis", 8000: "HTTP-Alt",
-    8080: "HTTP-Alt", 8443: "HTTPS-Alt"
+    8080: "HTTP-Alt", 8443: "HTTPS-Alt",
+    554: "RTSP", 2375: "Docker", 5672: "AMQP", 9200: "Elasticsearch",
+    11211: "Memcached", 27017: "MongoDB",
 }
 
 # ------------------------
@@ -852,6 +854,10 @@ def match_banner(raw: bytes) -> str:
         return "HTTP"
     if text.startswith("SIP/2.0"):
         return "SIP"
+    if text.startswith("RTSP/1.0"):
+        return "RTSP"
+    if re.match(r"VERSION \d", text):
+        return "Memcached"
     if text.startswith("RFB "):
         return "VNC"
     if text.startswith("220"):
@@ -1523,6 +1529,61 @@ def _handle_nfs(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return _parse_rpc_reply(_recv_frame(sock, max(0.5, ctx.timeout), _rpc_len))
 
 
+# ------------------------
+# Memcached and RTSP: one text request each
+# ------------------------
+
+def _parse_memcached(raw: bytes) -> ProbeResult:
+    """Reply to `version` is one line, VERSION 1.6.21."""
+    m = re.match(rb"VERSION (\d[\w.\-]*)", raw)
+    if not m:
+        return ProbeResult(text=_preview(raw), raw=raw)
+    version = m.group(1).decode("latin-1")
+    return ProbeResult(service="Memcached", text=f"Memcached {version}", raw=raw,
+                       fp={"fp_service": "Memcached", "fp_product": "Memcached", "fp_version": version})
+
+
+def _handle_memcached(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(b"version\r\n")
+    except OSError:
+        return ProbeResult()
+    return _parse_memcached(_recv_select_wait(sock, max(0.5, ctx.timeout)))
+
+
+def _rtsp_options_payload(ctx: ProbeCtx) -> bytes:
+    return (f"OPTIONS rtsp://{ctx.host_header}:554/ RTSP/1.0\r\nCSeq: 1\r\n"
+            f"User-Agent: barescan/1.0\r\n\r\n").encode()
+
+
+def _parse_rtsp(raw: bytes) -> ProbeResult:
+    """An RTSP reply starts with RTSP/1.0. The Server header names the product."""
+    if not raw.startswith(b"RTSP/1.0"):
+        return ProbeResult(text=_preview(raw), raw=raw)
+    head = raw.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+    server = ""
+    for line in head.split("\r\n")[1:]:
+        name, sep, value = line.partition(":")
+        if sep and name.strip().lower() == "server":
+            server = value.strip()
+            break
+    product, version = server, ""
+    m = re.match(r"^([^/\s]+)[/ ](?:.*?\s)?v?(\d[\w.\-]*)", server)
+    if m:
+        product, version = m.group(1), m.group(2)
+    text = " ".join(x for x in ("RTSP", product, version) if x)
+    return ProbeResult(service="RTSP", text=text, raw=raw,
+                       fp={"fp_service": "RTSP", "fp_product": product, "fp_version": version})
+
+
+def _handle_rtsp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(_rtsp_options_payload(ctx))
+    except OSError:
+        return ProbeResult()
+    return _parse_rtsp(_recv_select_wait(sock, max(0.5, ctx.timeout)))
+
+
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
     Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443), match_banner),
@@ -1543,6 +1604,8 @@ PROBES: List[Probe] = [
     Probe("oracle-tns", None, (1521,), match_banner, handler=_handle_oracle),
     Probe("dns-version", None, (53,), match_banner, handler=_handle_dns_tcp),
     Probe("nfs-null", None, (2049,), match_banner, handler=_handle_nfs),
+    Probe("memcached-version", None, (11211,), match_banner, handler=_handle_memcached),
+    Probe("rtsp-options", None, (554,), match_banner, handler=_handle_rtsp),
 ]
 
 _PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}

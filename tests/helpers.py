@@ -515,3 +515,19 @@ def probe_old(logical_port: int, srv: FakeServer, timeout: float = 1.0) -> Tuple
         return barescan.tcp_probe_banner("127.0.0.1", logical_port, timeout, None, existing_sock=s)
     finally:
         s.close()
+
+
+def recorder(reply, expect_prefix: bytes = b""):
+    """Read one request, record it, then answer with reply (bytes, or a callable taking the request)."""
+    def h(sock, srv):
+        req = sock.recv(65536)
+        if not req.startswith(expect_prefix):
+            _drain(sock)
+            return
+        h.requests.append(req)
+        out = reply(req) if callable(reply) else reply
+        if out:
+            sock.sendall(out)
+        _drain(sock)
+    h.requests = []
+    return h
