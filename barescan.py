@@ -1570,7 +1570,7 @@ def _parse_rtsp(raw: bytes) -> ProbeResult:
             server = value.strip()
             break
     product, version = server, ""
-    m = re.match(r"^([^/\s]+)[/ ](?:.*?\s)?v?(\d[\w.\-]*)", server)
+    m = re.match(r"^([^/\s]+)[/ ](?:.*?\s)??v?(\d[\w.\-]*)", server)
     if m:
         product, version = m.group(1), m.group(2)
     text = " ".join(x for x in ("RTSP", product, version) if x)
@@ -1751,7 +1751,7 @@ def _http_api(raw: bytes) -> Optional[Tuple[str, str, Dict[str, str]]]:
         return None
     try:
         doc = json.loads(body.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return None
     if not isinstance(doc, dict):
         return None

@@ -70,6 +70,9 @@ class HttpApi(unittest.TestCase):
         self.assertIsNone(barescan._http_api(http(b'[1, 2]')))
         self.assertIsNone(barescan._http_api(b"HTTP/1.1 200 OK\r\n"))
 
+    def test_http_api_deep_nesting_is_not_an_error(self):
+        self.assertIsNone(barescan._http_api(http(b"[" * 50000)))
+
     @unittest.skipUnless(HAVE_TLS, "openssl missing")
     def test_http_api_inside_tls(self):
         with FakeServer(reply_after(b"GET", ES), tls=True) as srv:

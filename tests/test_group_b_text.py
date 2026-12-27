@@ -72,6 +72,11 @@ class Rtsp(unittest.TestCase):
         self.assertEqual(r.fp["fp_product"], "Hikvision-Webs")
         self.assertEqual(r.fp["fp_version"], "")
 
+    def test_rtsp_version_before_comment(self):
+        raw = b"RTSP/1.0 200 OK\r\nServer: VLC/3.0.18 (LIVE555 Streaming Media v2016.11.28)\r\n\r\n"
+        fp = barescan._parse_rtsp(raw).fp
+        self.assertEqual((fp["fp_product"], fp["fp_version"]), ("VLC", "3.0.18"))
+
     def test_rtsp_no_server_header(self):
         with FakeServer(recorder(RTSP_BARE, b"OPTIONS")) as srv:
             r = run(srv, 554)
