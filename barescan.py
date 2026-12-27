@@ -1584,6 +1584,73 @@ def _handle_rtsp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return _parse_rtsp(_recv_select_wait(sock, max(0.5, ctx.timeout)))
 
 
+# ------------------------
+# AMQP 0-9-1: protocol header, server answers with Connection.Start
+# ------------------------
+
+_AMQP_HEADER = b"AMQP\x00\x00\x09\x01"
+_AMQP_FIXED = {"t": 1, "b": 1, "B": 1, "s": 2, "u": 2, "I": 4, "i": 4, "f": 4,
+               "l": 8, "L": 8, "d": 8, "T": 8, "D": 5, "V": 0}
+
+
+def _amqp_frame_len(buf: bytes) -> Optional[int]:
+    if buf.startswith(b"AMQP"):
+        return 8
+    return 7 + struct.unpack(">I", buf[3:7])[0] + 1 if len(buf) >= 7 else None
+
+
+def _amqp_strings(table: bytes) -> Dict[str, str]:
+    """Top-level long-string fields of a field table. Stops at a type it cannot size."""
+    out: Dict[str, str] = {}
+    pos = 0
+    try:
+        while pos < len(table):
+            n = table[pos]
+            name = table[pos + 1:pos + 1 + n].decode("latin-1")
+            pos += 1 + n
+            kind = chr(table[pos])
+            pos += 1
+            if kind in "SFAx":
+                ln = struct.unpack(">I", table[pos:pos + 4])[0]
+                value = table[pos + 4:pos + 4 + ln]
+                if len(value) < ln:
+                    break
+                if kind == "S":
+                    out[name] = value.decode("utf-8", "replace")
+                pos += 4 + ln
+            elif kind in _AMQP_FIXED:
+                pos += _AMQP_FIXED[kind]
+            else:
+                break
+    except (IndexError, struct.error):
+        pass
+    return out
+
+
+def _parse_amqp(raw: bytes) -> ProbeResult:
+    empty = {"fp_service": "AMQP", "fp_product": "", "fp_version": ""}
+    if raw.startswith(b"AMQP") and len(raw) >= 8:
+        return ProbeResult(service="AMQP", text="AMQP (version refused)", raw=raw, fp=empty)
+    if len(raw) < 11 or raw[0] != 1 or raw[7:11] != b"\x00\x0a\x00\x0a":
+        return ProbeResult(text=_preview(raw), raw=raw)
+    props: Dict[str, str] = {}
+    if len(raw) >= 17:
+        ln = struct.unpack(">I", raw[13:17])[0]
+        props = _amqp_strings(raw[17:17 + ln])
+    product, version = props.get("product", ""), props.get("version", "")
+    text = " ".join(x for x in ("AMQP", product, version) if x)
+    return ProbeResult(service="AMQP", text=text, raw=raw,
+                       fp={"fp_service": "AMQP", "fp_product": product, "fp_version": version})
+
+
+def _handle_amqp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(_AMQP_HEADER)
+    except OSError:
+        return ProbeResult()
+    return _parse_amqp(_recv_frame(sock, max(0.5, ctx.timeout), _amqp_frame_len))
+
+
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
     Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443), match_banner),
@@ -1606,6 +1673,7 @@ PROBES: List[Probe] = [
     Probe("nfs-null", None, (2049,), match_banner, handler=_handle_nfs),
     Probe("memcached-version", None, (11211,), match_banner, handler=_handle_memcached),
     Probe("rtsp-options", None, (554,), match_banner, handler=_handle_rtsp),
+    Probe("amqp-header", None, (5672,), match_banner, handler=_handle_amqp),
 ]
 
 _PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}

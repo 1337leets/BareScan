@@ -531,3 +531,20 @@ def recorder(reply, expect_prefix: bytes = b""):
         _drain(sock)
     h.requests = []
     return h
+
+
+def amqp_longstr(v: bytes) -> bytes:
+    return struct.pack(">I", len(v)) + v
+
+
+def amqp_table(entries) -> bytes:
+    """entries: (name, type char, encoded value) triples."""
+    body = b"".join(bytes([len(n)]) + n + t + v for n, t, v in entries)
+    return struct.pack(">I", len(body)) + body
+
+
+def amqp_connection_start(entries) -> bytes:
+    """Connection.Start method frame (AMQP 0-9-1) with the given server-properties."""
+    payload = (struct.pack(">HHBB", 10, 10, 0, 9) + amqp_table(entries)
+               + amqp_longstr(b"PLAIN AMQPLAIN") + amqp_longstr(b"en_US"))
+    return struct.pack(">BHI", 1, 0, len(payload)) + payload + b"\xce"
