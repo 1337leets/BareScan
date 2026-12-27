@@ -20,6 +20,13 @@ Minimal, low-noise network service fingerprinting tool using conservative banner
 - Oracle TNS listener version when the listener reports it
 - DNS server software and version from a `version.bind` query over TCP
 - NFS detection through an RPC NULL call
+- Memcached version from the `version` command over TCP
+- RTSP servers and the product named in their `Server` header
+- AMQP brokers such as RabbitMQ with product and version from the first frame the broker sends
+- MongoDB version from a `buildInfo` command, which works without logging in
+- Elasticsearch and OpenSearch version and cluster name from the JSON reply to `GET /`
+- Docker Engine API version, API level and platform from `GET /version` on port 2375
+- The default port list includes 554, 2375, 5672, 9200, 11211 and 27017, because an exposed database, broker or Docker API is worth finding even in a quick scan
 - Service fingerprinting with canonical product/version extraction
 - Preservation of packaging/revision tokens (e.g. `Debian-5+deb11u5`) in displayed versions
 - **Evidence-based TCP state model** — distinguishes `open`, `closed`, and `filtered` using the actual `connect()` errno, instead of lumping every non-open port into one bucket
@@ -165,6 +172,12 @@ Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for S
 - Oracle: a TNS CONNECT that asks only for the listener version. Newer listeners refuse it but still include an encoded version number, which BareScan decodes.
 - DNS: a CHAOS class TXT query for `version.bind`. Many servers hide or refuse it, which is reported as version hidden.
 - NFS: the NULL procedure of NFS version 3. It has no effect on the server and only shows whether the RPC program answers.
+- Memcached: the `version` command over TCP. The UDP `stats` request is never sent, because its large reply is what makes Memcached useful for amplification attacks.
+- RTSP: one `OPTIONS` request, the simplest request in the protocol.
+- AMQP: the AMQP 0-9-1 protocol header. The broker answers with a Connection.Start frame that lists its product and version. The connection is closed before any login.
+- MongoDB: one `buildInfo` command sent as an OP_MSG message. A server that refuses it is still reported as MongoDB, without a version.
+- Elasticsearch and OpenSearch: the normal `GET /` request. A server that asks for a password answers with an error instead of its version and is shown as plain HTTP.
+- Docker: one `GET /version` request on 2375. Port 2376 uses TLS with client certificates, so BareScan does not try to identify Docker there.
 
 These probes are all read only and follow the protocol specifications. They have been tested against simulated servers built from those specifications, not against every real implementation, so an unusual server may answer in a way that is not recognised yet.
 
