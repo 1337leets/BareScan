@@ -3281,6 +3281,37 @@ def proxy_check(ip: str, ports: List[int], timeout: float) -> Dict[str, Any]:
 
 
 # ------------------------
+# DNS interception check before the scan
+# ------------------------
+# Some networks answer every DNS query themselves, whatever address it was sent to. A query to
+# an address reserved for documentation (RFC 5737) reaches no real host, so any answer to it
+# must come from the network in between.
+DNS_CHECK_TARGET = ("192.0.2.1", 53)
+DNS_INTERCEPT_WARNING = ("[!] A DNS query to an unused test address (192.0.2.1) got an answer. "
+                         "The local network probably answers DNS itself, so a UDP 53 answer below "
+                         "may not come from the target.")
+
+
+def dns_intercept_check(name: str, timeout: float) -> Dict[str, Any]:
+    query = build_dns_query_qname(name)
+    answered = False
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return {"address": DNS_CHECK_TARGET[0], "answered": False}
+    try:
+        s.settimeout(timeout)
+        s.sendto(query, DNS_CHECK_TARGET)
+        data, _ = s.recvfrom(4096)
+        answered = len(data) >= 12 and data[:2] == query[:2] and bool(data[2] & 0x80)
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return {"address": DNS_CHECK_TARGET[0], "answered": answered}
+
+
+# ------------------------
 # Target going silent mid-scan
 # ------------------------
 # Some networks block a destination after a burst of connects. From then on every connect times
