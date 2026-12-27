@@ -1532,11 +1532,10 @@ def _handle_nfs(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
 
 
 # ------------------------
-# Memcached and RTSP: one text request each
+# Memcached and RTSP
 # ------------------------
 
 def _parse_memcached(raw: bytes) -> ProbeResult:
-    """Reply to `version` is one line, VERSION 1.6.21."""
     m = re.match(rb"VERSION (\d[\w.\-]*)", raw)
     if not m:
         return ProbeResult(text=_preview(raw), raw=raw)
@@ -1559,7 +1558,6 @@ def _rtsp_options_payload(ctx: ProbeCtx) -> bytes:
 
 
 def _parse_rtsp(raw: bytes) -> ProbeResult:
-    """An RTSP reply starts with RTSP/1.0. The Server header names the product."""
     if not raw.startswith(b"RTSP/1.0"):
         return ProbeResult(text=_preview(raw), raw=raw)
     head = raw.split(b"\r\n\r\n", 1)[0].decode("latin-1")
@@ -1587,7 +1585,7 @@ def _handle_rtsp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
 
 
 # ------------------------
-# AMQP 0-9-1: protocol header, server answers with Connection.Start
+# AMQP 0-9-1
 # ------------------------
 
 _AMQP_HEADER = b"AMQP\x00\x00\x09\x01"
@@ -1602,7 +1600,10 @@ def _amqp_frame_len(buf: bytes) -> Optional[int]:
 
 
 def _amqp_strings(table: bytes) -> Dict[str, str]:
-    """Top-level long-string fields of a field table. Stops at a type it cannot size."""
+    """
+    Read the long-string fields of an AMQP field table. Parsing stops at the first
+    type whose size is unknown, but keeps whatever it has already read.
+    """
     out: Dict[str, str] = {}
     pos = 0
     try:
@@ -1654,7 +1655,7 @@ def _handle_amqp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
 
 
 # ------------------------
-# MongoDB: buildInfo over OP_MSG (wire protocol, BSON)
+# MongoDB
 # ------------------------
 
 _MONGO_REQUEST_ID = 0x42530001
@@ -1674,7 +1675,10 @@ def _bson_doc(pairs: List[Tuple[str, Union[str, int]]]) -> bytes:
 
 
 def _bson_top_strings(doc: bytes) -> Dict[str, str]:
-    """Top-level string fields of a BSON document. Stops at a type it cannot size."""
+    """
+    Collect the top-level string fields of a BSON document and skip everything else.
+    Parsing stops at a type it cannot size or at a length that would move backwards.
+    """
     out: Dict[str, str] = {}
     pos = 4
     try:
@@ -1736,7 +1740,7 @@ def _handle_mongodb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
 
 
 # ------------------------
-# HTTP APIs: Elasticsearch, OpenSearch and Docker answer with JSON
+# JSON APIs over HTTP (Elasticsearch, OpenSearch, Docker)
 # ------------------------
 
 def _docker_version_payload(ctx: ProbeCtx) -> bytes:
@@ -1745,7 +1749,10 @@ def _docker_version_payload(ctx: ProbeCtx) -> bytes:
 
 
 def _http_api(raw: bytes) -> Optional[Tuple[str, str, Dict[str, str]]]:
-    """(service, text, fp) when an HTTP reply body is an Elasticsearch, OpenSearch or Docker answer."""
+    """
+    Return the service, summary text and fingerprint when the body of an HTTP reply
+    comes from Elasticsearch, OpenSearch or Docker, and None for anything else.
+    """
     head, sep, body = raw.partition(b"\r\n\r\n")
     if not sep or not head.startswith(b"HTTP/"):
         return None

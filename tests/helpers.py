@@ -518,7 +518,7 @@ def probe_old(logical_port: int, srv: FakeServer, timeout: float = 1.0) -> Tuple
 
 
 def recorder(reply, expect_prefix: bytes = b""):
-    """Read one request, record it, then answer with reply (bytes, or a callable taking the request)."""
+    """Record the first request and answer it with reply, which is either bytes or a function of the request."""
     def h(sock, srv):
         req = sock.recv(65536)
         if not req.startswith(expect_prefix):
@@ -538,20 +538,20 @@ def amqp_longstr(v: bytes) -> bytes:
 
 
 def amqp_table(entries) -> bytes:
-    """entries: (name, type char, encoded value) triples."""
+    """Build a field table from (name, type character, encoded value) triples."""
     body = b"".join(bytes([len(n)]) + n + t + v for n, t, v in entries)
     return struct.pack(">I", len(body)) + body
 
 
 def amqp_connection_start(entries) -> bytes:
-    """Connection.Start method frame (AMQP 0-9-1) with the given server-properties."""
+    """Build the Connection.Start frame a broker sends first, carrying the given server properties."""
     payload = (struct.pack(">HHBB", 10, 10, 0, 9) + amqp_table(entries)
                + amqp_longstr(b"PLAIN AMQPLAIN") + amqp_longstr(b"en_US"))
     return struct.pack(">BHI", 1, 0, len(payload)) + payload + b"\xce"
 
 
 def bson(pairs) -> bytes:
-    """Tiny BSON encoder for tests: str, int (int32), float, bool, dict values."""
+    """Encode a small BSON document. Only strings, int32 values, floats, booleans and nested dicts are needed here."""
     body = b""
     for k, v in pairs:
         key = k.encode() + b"\x00"
@@ -570,7 +570,7 @@ def bson(pairs) -> bytes:
 
 
 def mongo_reply(doc_pairs, response_to: int) -> bytes:
-    """OP_MSG reply with one kind-0 section."""
+    """Build an OP_MSG reply whose single body section holds the given document."""
     msg = struct.pack("<I", 0) + b"\x00" + bson(doc_pairs)
     return struct.pack("<iiii", 16 + len(msg), 7, response_to, 2013) + msg
 
