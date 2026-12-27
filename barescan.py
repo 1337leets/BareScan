@@ -1735,9 +1735,52 @@ def _handle_mongodb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return _parse_mongodb(_recv_frame(sock, max(0.5, ctx.timeout), _mongo_len))
 
 
+# ------------------------
+# HTTP APIs: Elasticsearch, OpenSearch and Docker answer with JSON
+# ------------------------
+
+def _docker_version_payload(ctx: ProbeCtx) -> bytes:
+    return (f"GET /version HTTP/1.0\r\nHost: {ctx.host_header}\r\n"
+            f"User-Agent: barescan/1.0\r\nConnection: close\r\n\r\n").encode()
+
+
+def _http_api(raw: bytes) -> Optional[Tuple[str, str, Dict[str, str]]]:
+    """(service, text, fp) when an HTTP reply body is an Elasticsearch, OpenSearch or Docker answer."""
+    head, sep, body = raw.partition(b"\r\n\r\n")
+    if not sep or not head.startswith(b"HTTP/"):
+        return None
+    try:
+        doc = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    ver = doc.get("version")
+    if isinstance(ver, dict) and isinstance(ver.get("number"), str):
+        opensearch = ver.get("distribution") == "opensearch"
+        if opensearch or doc.get("tagline") == "You Know, for Search":
+            product = "OpenSearch" if opensearch else "Elasticsearch"
+            number = ver["number"]
+            text = f"{product} {number}"
+            if isinstance(doc.get("cluster_name"), str):
+                text += f" cluster={doc['cluster_name']}"
+            return product, text, {"fp_service": product, "fp_product": product, "fp_version": number}
+    if isinstance(doc.get("ApiVersion"), str) and isinstance(doc.get("Version"), str):
+        number = doc["Version"]
+        extra = []
+        if doc["ApiVersion"]:
+            extra.append(f"API {doc['ApiVersion']}")
+        plat = "/".join(x for x in (doc.get("Os"), doc.get("Arch")) if isinstance(x, str) and x)
+        if plat:
+            extra.append(plat)
+        text = f"Docker {number}" + (f" ({', '.join(extra)})" if extra else "")
+        return "Docker", text, {"fp_service": "Docker", "fp_product": "Docker", "fp_version": number}
+    return None
+
+
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
-    Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443), match_banner),
+    Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443, 9200), match_banner),
     Probe("smtp-ehlo", b"EHLO scanner.example\r\n", (25, 587), match_banner),
     Probe("ftp-crlf", b"\r\n", (21,), match_banner),
     Probe("pop3-quit", b"QUIT\r\n", (110, 995), match_banner),
@@ -1759,6 +1802,7 @@ PROBES: List[Probe] = [
     Probe("rtsp-options", None, (554,), match_banner, handler=_handle_rtsp),
     Probe("amqp-header", None, (5672,), match_banner, handler=_handle_amqp),
     Probe("mongodb-buildinfo", None, (27017,), match_banner, handler=_handle_mongodb),
+    Probe("docker-version", _docker_version_payload, (2375,), match_banner),
 ]
 
 _PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}
@@ -1832,8 +1876,12 @@ def _run_one(sock: socket.socket, probe: Probe, ctx: ProbeCtx) -> ProbeResult:
         r.probe = r.probe or probe.name
         return r
     raw = _exchange(sock, probe, ctx, max(0.5, ctx.timeout))
-    return ProbeResult(service=probe.match(raw) if raw else "", probe=probe.name,
-                       text=_preview(raw), raw=raw)
+    service = probe.match(raw) if raw else ""
+    if service == "HTTP":
+        api = _http_api(raw)
+        if api:
+            return ProbeResult(service=api[0], probe=probe.name, text=api[1], raw=raw, fp=api[2])
+    return ProbeResult(service=service, probe=probe.name, text=_preview(raw), raw=raw)
 
 
 def _tls_session(sock: socket.socket, ctx: ProbeCtx, inner: Probe, res: ProbeResult,
@@ -1884,6 +1932,9 @@ def _tls_session(sock: socket.socket, ctx: ProbeCtx, inner: Probe, res: ProbeRes
         res.raw, res.text = raw, _preview(raw)
         res.service = tls_service_name(inner.match(raw) or match_banner(raw))
         res.probe = f"tls+{name}"
+        api = _http_api(raw) if res.service == "HTTPS" else None
+        if api:
+            res.service, res.text, res.fp = tls_service_name(api[0]), api[1], api[2]
     else:
         # The handshake itself is the server's answer, so the port is not silent
         res.raw, res.text = der, f"TLS {line}" if line else "TLS"
