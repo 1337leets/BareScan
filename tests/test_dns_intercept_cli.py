@@ -21,7 +21,7 @@ def tcp_rec(port):
     return {"proto": "tcp", "port": port, "service": "", "state": "closed", "banner": ""}
 
 
-def run_main(args, answered=True, udp_state="open", dns_sleep=0.0, proxy_sleep=0.0):
+def run_main(args, answered=True, udp_state="open", dns_sleep=0.0, proxy_sleep=0.0, udp=None):
     calls = []
 
     def dns(name, timeout):
@@ -35,12 +35,14 @@ def run_main(args, answered=True, udp_state="open", dns_sleep=0.0, proxy_sleep=0
 
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "o.json")
-        argv = ["barescan.py", "127.0.0.1", "-t", "0.3", "--no-retry-filtered", "--json", out] + list(args)
+        argv = ["barescan.py", "127.0.0.1", "-t", "0.3", "--json", out] + list(args)
+        if udp is None:
+            argv.append("--no-retry-filtered")
         buf = io.StringIO()
         with mock.patch.object(sys, "argv", argv), \
                 mock.patch.object(barescan, "dns_intercept_check", dns), \
                 mock.patch.object(barescan, "proxy_check", proxy), \
-                mock.patch.object(barescan, "udp_scan_one", lambda ip, port, *a, **k: udp_rec(port, udp_state)), \
+                mock.patch.object(barescan, "udp_scan_one", udp or (lambda ip, port, *a, **k: udp_rec(port, udp_state))), \
                 mock.patch.object(barescan, "tcp_scan_one", lambda ip, port, *a, **k: tcp_rec(port)), \
                 contextlib.redirect_stdout(buf):
             barescan.main()
@@ -82,6 +84,20 @@ class DnsInterceptCli(unittest.TestCase):
         _, data, calls = run_main(["--udp", "-p", "53", "--no-proxy-check"])
         self.assertEqual(calls, [])
         self.assertNotIn("dns_intercept", data)
+
+    def test_note_survives_udp_retry(self):
+        seen = {}
+
+        def udp(ip, port, *a, **k):
+            seen[port] = seen.get(port, 0) + 1
+            if port == 161:
+                return udp_rec(port, "closed")
+            return udp_rec(port, "open|filtered" if seen[port] == 1 else "open")
+
+        out, data, _ = run_main(["--udp-only", "--udp-ports", "53,161"], udp=udp)
+        self.assertEqual(udp53(data)["state"], "open")
+        self.assertIn("answer may come from the network", udp53(data).get("note", ""))
+        self.assertIn("answer may come from the network", out.split("Retry of silent UDP ports")[1])
 
     def test_checks_run_concurrently(self):
         start = time.monotonic()

@@ -3968,8 +3968,16 @@ def main() -> None:
 
     proxy_res: Optional[Dict[str, Any]] = None
     dns_res: Optional[Dict[str, Any]] = None
+
+    def mark_dns_intercept(rec: Optional[Dict[str, Any]]) -> None:
+        if not (dns_res and dns_res["answered"] and rec and rec.get("proto") == "udp"
+                and rec.get("port") == 53 and rec.get("state") == "open"):
+            return
+        note = "answer may come from the network"
+        rec["note"] = f"{rec['note']}, {note}" if rec.get("note") else note
+
     try:
-        # The DNS check runs in its own thread so that it costs no time on top of the proxy check
+        # The DNS check runs in its own thread, so that it overlaps with the proxy check when TCP is scanned too.
         dns_box: Dict[str, Any] = {}
         dns_thread = None
         if 53 in udp_ports and not args.no_proxy_check:
@@ -4005,9 +4013,7 @@ def main() -> None:
                     r = {"proto": key[0], "port": key[1], "service": COMMON_PORTS.get(key[1], ""), "state": "error", "_err": str(e), "banner": ""}
                 results_map[key] = r
                 done_tasks += 1
-                if dns_res and dns_res["answered"] and key == ("udp", 53) and r.get("state") == "open":
-                    note = "answer may come from the network"
-                    r["note"] = f"{r['note']}, {note}" if r.get("note") else note
+                mark_dns_intercept(r)
 
                 if silence is not None and silence.confirmed and r.get("proto") == "tcp" \
                         and r.get("state") == "filtered":
@@ -4120,6 +4126,7 @@ def main() -> None:
             print("\n--- Retry of silent UDP ports ---")
             if changed:
                 for port in changed:
+                    mark_dns_intercept(again[port])
                     results_map[("udp", port)] = again[port]
                     if args.open and again[port].get("state") != "open":
                         continue
