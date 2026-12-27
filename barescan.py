@@ -3661,6 +3661,36 @@ def udp_scan_one(ip: str, port: int, timeout: float, dns_query_for: Optional[str
     return r
 
 # ------------------------
+# Retry of silent UDP ports
+# ------------------------
+
+UDP_RETRY_MAX = 64
+UDP_RETRY_WORKERS = 2
+
+
+def pick_udp_retry(udp_results: List[Dict[str, Any]]) -> List[int]:
+    """
+    Hosts rate-limit their ICMP errors, so a quick scan can leave closed ports
+    looking silent. A retry only makes sense once some port came back closed,
+    because that shows ICMP gets through at all.
+    """
+    if not any(r.get("state") == "closed" for r in udp_results):
+        return []
+    silent = sorted(r["port"] for r in udp_results if r.get("state") == "open|filtered")
+    return silent[:UDP_RETRY_MAX]
+
+
+def retry_udp(ip: str, ports: List[int], timeout: float, dns_query_for: Optional[str],
+              need_banner: bool) -> Dict[int, Dict[str, Any]]:
+    out: Dict[int, Dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=UDP_RETRY_WORKERS) as ex:
+        futs = {ex.submit(udp_scan_one, ip, port, timeout, dns_query_for, need_banner): port for port in ports}
+        for fut in concurrent.futures.as_completed(futs):
+            out[futs[fut]] = fut.result()
+    return out
+
+
+# ------------------------
 # Main
 # ------------------------
 def render_record(rec: Dict[str, Any], args: argparse.Namespace, clean_host: str,
@@ -4001,6 +4031,30 @@ def main() -> None:
             print(f"Retried {len(retry_ports)} filtered ports, {answered} answered{suffix}")
         retry_stats = {"retried": len(retry_ports), "answered": answered, "common_only": common_only}
 
+    udp_retry_stats: Optional[Dict[str, int]] = None
+    if scan_udp and not args.no_retry_filtered and not interrupted and not silence_confirmed:
+        udp_results = [results_map[k] for k in ordered_keys if k[0] == "udp" and results_map[k] is not None]
+        udp_retry_ports = pick_udp_retry(udp_results)
+        if udp_retry_ports:
+            try:
+                progress.show(f"... retrying {len(udp_retry_ports)} silent UDP ports")
+                again = retry_udp(ip, udp_retry_ports, args.timeout, domain_for_query, need_banner_flag)
+            except KeyboardInterrupt:
+                again = {}
+                print("\n[!] Interrupted by user.")
+            progress.clear()
+            changed = [p for p in udp_retry_ports
+                       if p in again and again[p].get("state") not in ("open|filtered", "error")]
+            print("\n--- Retry of silent UDP ports ---")
+            if changed:
+                for port in changed:
+                    results_map[("udp", port)] = again[port]
+                    if args.open and again[port].get("state") != "open":
+                        continue
+                    print(render_record(again[port], args, clean_host, all_banner_texts))
+            print(f"Retried {len(udp_retry_ports)} silent UDP ports, {len(changed)} answered")
+            udp_retry_stats = {"tried": len(udp_retry_ports), "changed": len(changed)}
+
     end_time = time.time()
     finish_ts = datetime.now(timezone.utc).isoformat()
 
@@ -4119,6 +4173,8 @@ def main() -> None:
             out["tarpit"] = tarpit.stats()
         if retry_stats is not None:
             out["filtered_retry"] = retry_stats
+        if udp_retry_stats is not None:
+            out["udp_retry"] = udp_retry_stats
         if scan_tcp and deep_budget is not None:
             out["deep"] = deep_budget.stats()
         if proxy_res is not None:
