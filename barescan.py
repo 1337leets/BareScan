@@ -132,6 +132,23 @@ def parse_ports(spec: str) -> List[int]:
                 out.add(v)
     return sorted(out)
 
+def scan_port_lists(ports_spec: str, udp_spec: Optional[str], scan_tcp: bool,
+                    scan_udp: bool) -> Tuple[List[int], List[int]]:
+    """
+    Pick the TCP and UDP port lists. Without -p each protocol gets its own default
+    list, an explicit -p applies to both, and --udp-ports replaces the UDP list.
+    """
+    tcp = parse_ports(ports_spec) if scan_tcp else []
+    if not scan_udp:
+        udp: List[int] = []
+    elif udp_spec:
+        udp = parse_ports(udp_spec)
+    elif ports_spec:
+        udp = parse_ports(ports_spec)
+    else:
+        udp = sorted(UDP_PORTS)
+    return tcp, udp
+
 def _parse_timeout(value: str) -> float:
     """Parse timeout; accept '.' or ',' decimal separator and require >0."""
     try:
@@ -3747,6 +3764,8 @@ def main() -> None:
     p.add_argument("-p", "--ports", default="", help="comma list or range e.g. '22,80' or '1-1024' (default: common set)")
     p.add_argument("--udp", action="store_true", help="scan both TCP and UDP (TCP+UDP)")
     p.add_argument("--udp-only", action="store_true", help="scan only UDP (no TCP)")
+    p.add_argument("--udp-ports", default=None,
+                   help="UDP ports to scan, same syntax as -p (default: -p if given, else the common UDP set)")
     p.add_argument("--timeout", "-t", type=_parse_timeout, default=1.0, help="per-port timeout (s)")
     p.add_argument("--threads", "-T", type=int, default=200, help="worker threads (upper limit for adaptive concurrency)")
     p.add_argument("--no-adaptive", action="store_true",
@@ -3803,16 +3822,18 @@ def main() -> None:
     host_header = clean_host
 
     domain_for_query = args.dns_domain if args.dns_domain else (clean_host if "." in clean_host else "www.example.com")
-    ports = parse_ports(args.ports)
-    if not ports:
+    tcp_ports, udp_ports = scan_port_lists(args.ports, args.udp_ports, scan_tcp, scan_udp)
+    if not tcp_ports and not udp_ports:
         print("[!] No ports to scan.")
         return
+    ports = sorted(set(tcp_ports) | set(udp_ports))
 
     ordered_keys = []
+    tcp_set, udp_set = set(tcp_ports), set(udp_ports)
     for port in ports:
-        if scan_tcp:
+        if port in tcp_set:
             ordered_keys.append(("tcp", port))
-        if scan_udp:
+        if port in udp_set:
             ordered_keys.append(("udp", port))
 
     results_map: Dict[Tuple[str,int], Optional[Dict[str,Any]]] = {k: None for k in ordered_keys}
@@ -3866,7 +3887,7 @@ def main() -> None:
     proxy_res: Optional[Dict[str, Any]] = None
     try:
         if scan_tcp and not args.no_proxy_check:
-            proxy_res = proxy_check(ip, pick_proxy_ports(ports), args.timeout)
+            proxy_res = proxy_check(ip, pick_proxy_ports(tcp_ports), args.timeout)
             if proxy_res["suspected"]:
                 print(PROXY_WARNING)
         with concurrent.futures.ThreadPoolExecutor(max_workers=actual_threads) as ex:
@@ -4000,7 +4021,10 @@ def main() -> None:
 
     # summary
     open_tcp = sum(1 for k,r in results_map.items() if r and r.get("proto")=="tcp" and r.get("state")=="open")
-    open_udp = sum(1 for k,r in results_map.items() if r and r.get("proto")=="udp" and r.get("state")=="open")
+    udp_count = lambda st: sum(1 for r in results_map.values() if r and r.get("proto") == "udp" and r.get("state") == st)
+    open_udp, closed_udp, filtered_udp, open_filtered_udp = (
+        udp_count("open"), udp_count("closed"), udp_count("filtered"), udp_count("open|filtered"))
+    udp_line = f"UDP open: {open_udp}, closed: {closed_udp}, filtered: {filtered_udp}, open|filtered: {open_filtered_udp}"
     closed_tcp = sum(1 for k,r in results_map.items() if r and r.get("proto")=="tcp" and r.get("state")=="closed")
     filtered_tcp = sum(1 for k,r in results_map.items() if r and r.get("proto")=="tcp" and r.get("state")=="filtered")
     responsive_tcp = sum(
@@ -4025,13 +4049,12 @@ def main() -> None:
         if args.open:
             print(f"UDP open: {open_udp}")
         else:
-            total_udp = sum(1 for k in results_map if k[0] == "udp")
-            print(f"UDP open: {open_udp}, total results: {total_udp}")
+            print(udp_line)
     else:
         if args.open:
             print(f"TCP open: {open_tcp}, UDP open: {open_udp}")
         else:
-            print(f"TCP open: {open_tcp}, closed: {closed_tcp}, filtered: {filtered_tcp}; UDP open: {open_udp}")
+            print(f"TCP open: {open_tcp}, closed: {closed_tcp}, filtered: {filtered_tcp}; {udp_line}")
     # Responsive split is only meaningful when banner-grabbing is on.
     if args.banner and scan_tcp:
         print(f"TCP responsive: {responsive_tcp}, no-data: {handshake_only_tcp}")
@@ -4069,6 +4092,9 @@ def main() -> None:
         summary = {
             "tcp_open": open_tcp,
             "udp_open": open_udp,
+            "udp_closed": closed_udp,
+            "udp_filtered": filtered_udp,
+            "udp_open_filtered": open_filtered_udp,
             "total_results": len(results_map),
             "ports_scanned": ports,
             "scan_type": scan_type_str,

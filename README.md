@@ -87,7 +87,7 @@ Because of this, scanning the same target from two different vantage points and 
 ## Usage & options (highlights)
 
 ```
-usage: barescan.py target [-p PORTS] [--udp] [--udp-only] [-t TIMEOUT] [-T THREADS] [--no-adaptive] [--probe-all]
+usage: barescan.py target [-p PORTS] [--udp] [--udp-only] [--udp-ports PORTS] [-t TIMEOUT] [-T THREADS] [--no-adaptive] [--probe-all]
                          [--fingerprint] [--banner] [--raw] [--retries N] [--deep] [--no-retry-filtered] [--keep-going] [--no-proxy-check]
                          [--open] [--json FILE] [--dns-domain DOMAIN]
 ```
@@ -96,6 +96,7 @@ Key flags:
 
 - `-p`, `--ports` — comma list or ranges, e.g. `22,80,1-1024`. Default: common ports set in `COMMON_PORTS`.
 - `--udp`, `--udp-only` — include UDP scanning (UDP is optional by default).
+- `--udp-ports` — UDP ports to scan, with the same syntax as `-p`. Without `-p` or `--udp-ports`, UDP scans its own common set (`UDP_PORTS`, 16 ports such as DNS, NTP, SNMP, IKE, SSDP and mDNS) instead of the TCP list, because most TCP services have nothing listening on the same UDP port. An explicit `-p` still applies to both protocols.
 - `-t`, `--timeout` — per-port timeout in seconds (accepts `,` or `.` decimal).
 - `-T`, `--threads` — worker threads (default 200). With adaptive concurrency this is the upper limit.
 - `--no-adaptive` — keep `--threads` connection attempts in flight all the time, as older versions did.
