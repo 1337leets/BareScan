@@ -51,10 +51,11 @@ class UdpListener:
 
 
 class FakeUdpSocket:
-    """Stands in for socket.socket: send works, recv raises the given error."""
+    """Stands in for socket.socket. Sending works unless send_err is given, and recv raises err."""
 
-    def __init__(self, err):
+    def __init__(self, err, send_err=None):
         self.err = err
+        self.send_err = send_err
 
     def settimeout(self, t):
         pass
@@ -63,6 +64,8 @@ class FakeUdpSocket:
         pass
 
     def sendto(self, data, addr):
+        if self.send_err:
+            raise self.send_err
         return len(data)
 
     def recvfrom(self, n):
@@ -72,6 +75,8 @@ class FakeUdpSocket:
         pass
 
     def send(self, data):
+        if self.send_err:
+            raise self.send_err
         return len(data)
 
     def recv(self, n):
@@ -104,9 +109,22 @@ class UdpStates(unittest.TestCase):
         self.assertEqual(r["state"], "open|filtered")
 
     def test_udp_filtered_errnos(self):
-        for code in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EACCES, errno.EPERM):
+        for code in (errno.EHOSTUNREACH, errno.ENETUNREACH):
             r = scan_with_error(OSError(code, "x"))
             self.assertEqual(r["state"], "filtered", errno.errorcode[code])
+
+    def test_udp_rare_icmp_errnos_are_filtered(self):
+        for code in (errno.ENOPROTOOPT, errno.EHOSTDOWN, errno.ENONET):
+            r = scan_with_error(OSError(code, "x"))
+            self.assertEqual(r["state"], "filtered", errno.errorcode[code])
+
+    def test_udp_local_send_error_is_not_filtered(self):
+        for code in (errno.EACCES, errno.EPERM, errno.ENETUNREACH):
+            fake = FakeUdpSocket(socket.timeout(), send_err=OSError(code, "local"))
+            with mock.patch.object(barescan.socket, "socket", lambda *a, **k: fake):
+                r = barescan.udp_scan_one("127.0.0.1", 40000, 0.3)
+            self.assertEqual(r["state"], "error", errno.errorcode[code])
+            self.assertIn("_err", r)
 
     def test_udp_error_then_nothing(self):
         r = scan_with_error(ConnectionRefusedError(errno.ECONNREFUSED, "refused"))

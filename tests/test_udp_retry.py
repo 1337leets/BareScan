@@ -99,3 +99,50 @@ class RetryInMain(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RetryInterrupt(unittest.TestCase):
+
+    def test_retry_udp_stops_on_ctrl_c_and_keeps_finished(self):
+        def scan(ip, port, *a, **k):
+            if port == 3:
+                time.sleep(0.15)
+                raise KeyboardInterrupt
+            time.sleep(0.3)
+            return rec(port, "closed")
+
+        partial = {}
+        start = time.monotonic()
+        with mock.patch.object(barescan, "udp_scan_one", scan):
+            with self.assertRaises(KeyboardInterrupt):
+                barescan.retry_udp("127.0.0.1", list(range(1, 21)), 0.3, None, False, results=partial)
+        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertTrue(set(partial) <= set(range(1, 21)))
+
+    def test_ctrl_c_in_tcp_retry_skips_udp_retry(self):
+        udp_calls = []
+
+        def tcp(ip, port, *a, **k):
+            state = "closed" if port == 7001 else "filtered"
+            return {"proto": "tcp", "port": port, "service": "", "state": state, "banner": ""}
+
+        def udp(ip, port, *a, **k):
+            udp_calls.append(port)
+            return rec(port, "closed" if port == 7001 else "open|filtered")
+
+        def boom(*a, **k):
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "o.json")
+            argv = ["barescan.py", "127.0.0.1", "--udp", "-p", "7001,7002", "-t", "0.3",
+                    "--no-proxy-check", "--json", out]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(barescan, "tcp_scan_one", tcp), \
+                    mock.patch.object(barescan, "udp_scan_one", udp), \
+                    mock.patch.object(barescan, "retry_filtered", boom), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                barescan.main()
+            with open(out) as f:
+                data = json.load(f)
+        self.assertNotIn("udp_retry", data)
+        self.assertEqual(sorted(udp_calls), [7001, 7002])

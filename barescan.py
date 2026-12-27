@@ -3552,7 +3552,9 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
         tarpit.port_done(r["state"])
     return r
 
-_UDP_FILTERED_ERRNOS = (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EACCES, errno.EPERM)
+# Errors the kernel derives from ICMP unreachable messages other than port unreachable
+_UDP_FILTERED_ERRNOS = (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENOPROTOOPT,
+                        errno.EHOSTDOWN, getattr(errno, "ENONET", errno.EHOSTUNREACH))
 # Python does not export this Linux socket option, and the number means something else on BSD
 _IP_RECVERR = getattr(socket, "IP_RECVERR", 11)
 
@@ -3603,15 +3605,23 @@ def udp_scan_one(ip: str, port: int, timeout: float, dns_query_for: Optional[str
                 recverr = True
             except OSError:
                 pass
+        # A failure while sending is local (no route, a local firewall, a broadcast
+        # address) and says nothing about the port, so it is reported as an error.
         try:
             if recverr:
                 s.sendto(payload, (ip, port))
+            else:
+                s.connect((ip, port))
+                s.send(payload)
+        except OSError as e:
+            r["state"], r["_err"] = "error", str(e)
+            return r
+        try:
+            if recverr:
                 data, addr = s.recvfrom(4096)
                 if addr and addr[0] != ip:
                     r["note"] = f"udp response from {addr[0]}"
             else:
-                s.connect((ip, port))
-                s.send(payload)
                 data = s.recv(4096)
         except socket.timeout:
             return r
@@ -3681,12 +3691,23 @@ def pick_udp_retry(udp_results: List[Dict[str, Any]]) -> List[int]:
 
 
 def retry_udp(ip: str, ports: List[int], timeout: float, dns_query_for: Optional[str],
-              need_banner: bool) -> Dict[int, Dict[str, Any]]:
-    out: Dict[int, Dict[str, Any]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=UDP_RETRY_WORKERS) as ex:
-        futs = {ex.submit(udp_scan_one, ip, port, timeout, dns_query_for, need_banner): port for port in ports}
+              need_banner: bool, results: Optional[Dict[int, Dict[str, Any]]] = None) -> Dict[int, Dict[str, Any]]:
+    """
+    Records are written into results as they finish, so that after Ctrl-C the
+    caller still has the ports that were done. Queued ports are cancelled then.
+    """
+    out = results if results is not None else {}
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=UDP_RETRY_WORKERS)
+    futs = {ex.submit(udp_scan_one, ip, port, timeout, dns_query_for, need_banner): port for port in ports}
+    try:
         for fut in concurrent.futures.as_completed(futs):
             out[futs[fut]] = fut.result()
+    except KeyboardInterrupt:
+        for fut in futs:
+            fut.cancel()
+        ex.shutdown(wait=False)
+        raise
+    ex.shutdown(wait=True)
     return out
 
 
@@ -4009,6 +4030,7 @@ def main() -> None:
                                args.deep, tarpit, results=retried, deep_budget=deep_budget,
                                progress=lambda d, n: progress.show(f"... retry {d}/{n} done"))
             except KeyboardInterrupt:
+                interrupted = True
                 progress.clear()
                 print("\n[!] Interrupted by user.")
             progress.clear()
@@ -4036,11 +4058,13 @@ def main() -> None:
         udp_results = [results_map[k] for k in ordered_keys if k[0] == "udp" and results_map[k] is not None]
         udp_retry_ports = pick_udp_retry(udp_results)
         if udp_retry_ports:
+            again: Dict[int, Dict[str, Any]] = {}
             try:
                 progress.show(f"... retrying {len(udp_retry_ports)} silent UDP ports")
-                again = retry_udp(ip, udp_retry_ports, args.timeout, domain_for_query, need_banner_flag)
+                retry_udp(ip, udp_retry_ports, args.timeout, domain_for_query, need_banner_flag, results=again)
             except KeyboardInterrupt:
-                again = {}
+                interrupted = True
+                progress.clear()
                 print("\n[!] Interrupted by user.")
             progress.clear()
             changed = [p for p in udp_retry_ports
@@ -4052,8 +4076,11 @@ def main() -> None:
                     if args.open and again[port].get("state") != "open":
                         continue
                     print(render_record(again[port], args, clean_host, all_banner_texts))
-            print(f"Retried {len(udp_retry_ports)} silent UDP ports, {len(changed)} answered")
-            udp_retry_stats = {"tried": len(udp_retry_ports), "changed": len(changed)}
+            tried = len(again) if interrupted else len(udp_retry_ports)
+            print(f"Retried {tried} silent UDP ports, {len(changed)} answered")
+            udp_retry_stats = {"tried": tried, "changed": len(changed)}
+            if interrupted:
+                udp_retry_stats["interrupted"] = True
 
     end_time = time.time()
     finish_ts = datetime.now(timezone.utc).isoformat()

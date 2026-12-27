@@ -73,7 +73,7 @@ UDP has no reset packet of its own. A host with nothing listening on a UDP port 
 | filtered | `[FILTERED]` | ICMP host or network unreachable or administratively prohibited came back |
 | open\|filtered | `[OPEN\|FILTERED]` | Nothing came back. Many UDP services ignore a packet they do not understand, so the port may be open, or a firewall may have dropped the packet |
 
-Hosts limit how fast they send ICMP errors, so in a quick scan some closed ports can still show as open|filtered. Many mobile data networks drop ICMP entirely, and there most UDP ports stay open|filtered.
+A datagram that cannot even leave the scanning device, for example without a network connection, is reported as an error rather than as filtered. Hosts limit how fast they send ICMP errors, so in a quick scan some closed ports can still show as open|filtered. Many mobile data networks drop ICMP entirely, and there most UDP ports stay open|filtered.
 
 ## Reading the network around the target
 
