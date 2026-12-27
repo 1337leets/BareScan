@@ -64,7 +64,16 @@ BareScan reports four TCP outcomes. The distinction matters because a port that 
 | closed | `[CLOSED]` | The target sent a TCP RST (`ECONNREFUSED`) — nothing is listening |
 | filtered | `[FILTERED]` | No response at all within the timeout (`EAGAIN`/`ETIMEDOUT`/ICMP unreach) — a firewall is dropping the packet |
 
-UDP is reported as `open` or `closed/filtered`; without ICMP port-unreachable handling the two cannot be reliably separated, so the label stays honest about that ambiguity.
+UDP has no reset packet of its own. A host with nothing listening on a UDP port answers with an ICMP port unreachable message instead, and the kernel hands that error to the scanning socket without any special privileges. On Linux and Android BareScan turns on `IP_RECVERR` for this, which also keeps replies that come back from another address of the same host. Elsewhere it uses a connected socket.
+
+| UDP state | Console label | Meaning |
+|-----------|---------------|---------|
+| open | `[OPEN]` | The service answered |
+| closed | `[CLOSED]` | ICMP port unreachable came back, so nothing is listening |
+| filtered | `[FILTERED]` | ICMP host or network unreachable or administratively prohibited came back |
+| open\|filtered | `[OPEN\|FILTERED]` | Nothing came back. Many UDP services ignore a packet they do not understand, so the port may be open, or a firewall may have dropped the packet |
+
+Hosts limit how fast they send ICMP errors, so in a quick scan some closed ports can still show as open|filtered. Many mobile data networks drop ICMP entirely, and there most UDP ports stay open|filtered.
 
 ## Reading the network around the target
 

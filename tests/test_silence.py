@@ -50,7 +50,7 @@ class SilenceDetectorTest(unittest.TestCase):
     def test_udp_ignored(self):
         d = SilenceDetector()
         recs = [tcp(1, "closed")]
-        recs += [{"proto": "udp", "port": i, "state": "closed/filtered"} for i in range(100, 130)]
+        recs += [{"proto": "udp", "port": i, "state": "open|filtered"} for i in range(100, 130)]
         recs += [{"proto": "udp", "port": 53, "state": "open"}]
         self.assertFalse(any(feed(d, recs)))
         self.assertEqual(d.run_ports, [])

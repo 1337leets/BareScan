@@ -59,6 +59,13 @@ COMMON_PORTS = {
     11211: "Memcached", 27017: "MongoDB",
 }
 
+# UDP has its own default list, because most TCP services have nothing listening on the same UDP port
+UDP_PORTS = {
+    53: "DNS", 67: "DHCP", 68: "DHCP", 69: "TFTP", 123: "NTP", 137: "NetBIOS-NS",
+    138: "NetBIOS-DGM", 161: "SNMP", 162: "SNMPTRAP", 500: "IKE", 514: "SYSLOG",
+    520: "RIP", 1900: "SSDP", 4500: "IPsec-NAT-T", 5060: "SIP", 5353: "mDNS",
+}
+
 # ------------------------
 # Centralized patterns & mappings
 # ------------------------
@@ -3528,10 +3535,37 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
         tarpit.port_done(r["state"])
     return r
 
+_UDP_FILTERED_ERRNOS = (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EACCES, errno.EPERM)
+# Python does not export this Linux socket option, and the number means something else on BSD
+_IP_RECVERR = getattr(socket, "IP_RECVERR", 11)
+
+
+def _udp_recverr_supported() -> bool:
+    return sys.platform.startswith(("linux", "android"))
+
+
+def _udp_error_state(err: OSError) -> str:
+    """
+    The kernel reports an ICMP error for our datagram on the next send or recv.
+    Port unreachable means nothing listens, while host or network unreachable
+    and admin prohibited mean that a filter is in the way.
+    """
+    if err.errno == errno.ECONNREFUSED:
+        return "closed"
+    if err.errno in _UDP_FILTERED_ERRNOS:
+        return "filtered"
+    return "error"
+
+
 def udp_scan_one(ip: str, port: int, timeout: float, dns_query_for: Optional[str] = None, need_banner: bool = False) -> Dict[str, Any]:
-    r: Dict[str, Any] = {"proto": "udp", "port": port, "service": COMMON_PORTS.get(port, ""), "state": "closed/filtered", "banner": ""}
+    r: Dict[str, Any] = {"proto": "udp", "port": port, "service": UDP_PORTS.get(port) or COMMON_PORTS.get(port, ""),
+                         "state": "open|filtered", "banner": ""}
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError as e:
+        r["state"], r["_err"] = "error", str(e)
+        return r
+    try:
         s.settimeout(timeout)
         payload = b"\x00"
         if port == 53:
@@ -3542,61 +3576,71 @@ def udp_scan_one(ip: str, port: int, timeout: float, dns_query_for: Optional[str
             payload = b"\x30\x0c\x02\x01\x01\x04\x06public\xa0\x00\x02\x01\x00"
         elif port == 69:
             payload = b"\x00\x01" + b"test" + b"\x00" + b"octet" + b"\x00"
-        try:
-            s.sendto(payload, (ip, port))
-        except Exception:
+        # With IP_RECVERR an unconnected socket still learns about ICMP errors and
+        # also accepts a reply from another address of a multihomed host. Without
+        # it, a connected socket is the portable way to see the errors.
+        recverr = False
+        if _udp_recverr_supported():
             try:
-                s.close()
-            except Exception:
+                s.setsockopt(socket.IPPROTO_IP, _IP_RECVERR, 1)
+                recverr = True
+            except OSError:
                 pass
-            return r
         try:
-            data, addr = s.recvfrom(4096)
-            if data:
-                r["state"] = "open"
-                r["_raw_banner"] = data
-
-                # Protocol-specific parsing for readable banner
-                if port == 53:
-                    parsed = _parse_dns_response(data, dns_query_for or "")
-                    if parsed:
-                        r["banner"] = parsed.get("summary", "")
-                        # Stash structured fields for JSON
-                        for k in ("dns_rcode_name", "dns_ancount", "dns_answers"):
-                            if k in parsed:
-                                r[k] = parsed[k]
-                    else:
-                        r["banner"] = data.decode("latin-1").strip()[:4000]
-                elif port == 123:
-                    parsed = _parse_ntp_response(data)
-                    if parsed:
-                        r["banner"] = parsed.get("summary", "")
-                        for k in ("ntp_version", "ntp_stratum", "ntp_mode", "ntp_ref"):
-                            if k in parsed:
-                                r[k] = parsed[k]
-                    else:
-                        r["banner"] = data.decode("latin-1").strip()[:4000]
-                else:
-                    try:
-                        r["banner"] = data.decode("latin-1").strip()[:4000]
-                    except Exception:
-                        r["banner"] = repr(data)[:200]
-
+            if recverr:
+                s.sendto(payload, (ip, port))
+                data, addr = s.recvfrom(4096)
                 if addr and addr[0] != ip:
                     r["note"] = f"udp response from {addr[0]}"
+            else:
+                s.connect((ip, port))
+                s.send(payload)
+                data = s.recv(4096)
         except socket.timeout:
-            r["state"] = "closed/filtered"
-        except Exception as e:
-            r["state"] = "error"
-            r["_err"] = str(e)
-        finally:
-            try:
-                s.close()
-            except Exception:
-                pass
+            return r
+        except OSError as e:
+            r["state"] = _udp_error_state(e)
+            if r["state"] == "error":
+                r["_err"] = str(e)
+            return r
+        if data:
+            r["state"] = "open"
+            r["_raw_banner"] = data
+
+            # Protocol-specific parsing for readable banner
+            if port == 53:
+                parsed = _parse_dns_response(data, dns_query_for or "")
+                if parsed:
+                    r["banner"] = parsed.get("summary", "")
+                    # Stash structured fields for JSON
+                    for k in ("dns_rcode_name", "dns_ancount", "dns_answers"):
+                        if k in parsed:
+                            r[k] = parsed[k]
+                else:
+                    r["banner"] = data.decode("latin-1").strip()[:4000]
+            elif port == 123:
+                parsed = _parse_ntp_response(data)
+                if parsed:
+                    r["banner"] = parsed.get("summary", "")
+                    for k in ("ntp_version", "ntp_stratum", "ntp_mode", "ntp_ref"):
+                        if k in parsed:
+                            r[k] = parsed[k]
+                else:
+                    r["banner"] = data.decode("latin-1").strip()[:4000]
+            else:
+                try:
+                    r["banner"] = data.decode("latin-1").strip()[:4000]
+                except Exception:
+                    r["banner"] = repr(data)[:200]
+
     except Exception as e:
         r["state"] = "error"
         r["_err"] = str(e)
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
     return r
 
 # ------------------------
