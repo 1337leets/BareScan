@@ -14,7 +14,7 @@ class DeepWaitPipeline(unittest.TestCase):
         """Run the pipeline and return (probe name, ctx.timeout) for every _run_one call."""
         seen = []
 
-        def fake_run_one(sock, probe, ctx):
+        def fake_run_one(sock, probe, ctx, port=None):
             seen.append((probe.name, ctx.timeout))
             return barescan.ProbeResult()
 

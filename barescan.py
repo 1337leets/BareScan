@@ -1900,13 +1900,28 @@ def _exchange(sock: socket.socket, probe: Probe, ctx: ProbeCtx, wait: float) -> 
         return b""
 
 
-def _run_one(sock: socket.socket, probe: Probe, ctx: ProbeCtx) -> ProbeResult:
+# A web server always answers a GET, but a site that builds its front page on every request can
+# take longer than the scan timeout. On the ports where HTTP is expected the wait is therefore
+# three times the timeout, capped at a few seconds. Elsewhere the short wait stays, so that a
+# network that accepts every connection does not slow the whole scan down.
+SLOW_REPLY_PROBES = ("http-get", "docker-version")
+SLOW_REPLY_CAP = 3.0
+
+
+def _reply_wait(probe: Probe, port: Optional[int], ctx: ProbeCtx) -> float:
+    base = max(0.5, ctx.timeout)
+    if probe.name in SLOW_REPLY_PROBES and port in probe.ports:
+        return max(base, min(3 * ctx.timeout, SLOW_REPLY_CAP))
+    return base
+
+
+def _run_one(sock: socket.socket, probe: Probe, ctx: ProbeCtx, port: Optional[int] = None) -> ProbeResult:
     """Run one probe on a socket and return what it found (service may be empty)."""
     if probe.handler is not None:
         r = probe.handler(sock, ctx)
         r.probe = r.probe or probe.name
         return r
-    raw = _exchange(sock, probe, ctx, max(0.5, ctx.timeout))
+    raw = _exchange(sock, probe, ctx, _reply_wait(probe, port, ctx))
     service = probe.match(raw) if raw else ""
     if service == "HTTP":
         api = _http_api(raw)
@@ -1916,7 +1931,7 @@ def _run_one(sock: socket.socket, probe: Probe, ctx: ProbeCtx) -> ProbeResult:
 
 
 def _tls_session(sock: socket.socket, ctx: ProbeCtx, inner: Probe, res: ProbeResult,
-                 keep: List[socket.socket]) -> bool:
+                 keep: List[socket.socket], port: Optional[int] = None) -> bool:
     """
     Try TLS on sock. On success fill res (service, tls, text, raw) and return True.
     The wrapped socket is appended to keep so the caller closes it.
@@ -1957,7 +1972,7 @@ def _tls_session(sock: socket.socket, ctx: ProbeCtx, inner: Probe, res: ProbeRes
         raw = r.raw
         name = inner.name
     elif not raw:
-        raw = _exchange(ss, inner, ctx, max(0.5, ctx.timeout))
+        raw = _exchange(ss, inner, ctx, _reply_wait(inner, port, ctx))
         name = inner.name
     if raw:
         res.raw, res.text = raw, _preview(raw)
@@ -2019,7 +2034,7 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
         sock = first_sock
         skip_tls = False
         if port in TLS_PORTS:
-            if _tls_session(first_sock, ctx, _PROBES_BY_NAME[TLS_PORTS[port]], res, opened):
+            if _tls_session(first_sock, ctx, _PROBES_BY_NAME[TLS_PORTS[port]], res, opened, port):
                 return res
             skip_tls = True
             try:
@@ -2041,7 +2056,7 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
 
         # 3. priority probe on the same connection
         tried.add(prio.name)
-        r = _run_one(sock, prio, ctx)
+        r = _run_one(sock, prio, ctx, port)
         if r.raw:
             if res.raw:
                 # banner plus the probe's reply, e.g. SMTP greeting then EHLO capabilities
@@ -2071,7 +2086,7 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                 s = new_conn()
             except OSError:
                 s = None
-            if s is not None and _tls_session(s, ctx, prio, res, opened):
+            if s is not None and _tls_session(s, ctx, prio, res, opened, port):
                 return res
             if res.service:
                 return res

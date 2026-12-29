@@ -124,7 +124,9 @@ class Pipeline(unittest.TestCase):
             start = time.monotonic()
             r = run(srv, 443)
             elapsed = time.monotonic() - start
-        self.assertLess(elapsed, min(T + 1.5, 5.0) + 1 + 2 * max(0.5, T))
+        http_wait = barescan._reply_wait(barescan._PROBES_BY_NAME["http-get"], 443,
+                                         barescan.ProbeCtx(host_header="h", timeout=T))
+        self.assertLess(elapsed, min(T + 1.5, 5.0) + 1 + max(0.5, T) + http_wait)
         self.assertEqual(r.service, "")
 
     def test_second_connection_refused(self):
