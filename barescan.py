@@ -275,6 +275,14 @@ def _parse_mysql_handshake_raw(raw: bytes) -> dict:
         pass
     return {}
 
+def _valid_dns_name(name: str) -> bool:
+    """A DNS name has labels of 1 to 63 bytes and is at most 253 characters long."""
+    name = name.rstrip(".")
+    if not name or len(name) > 253:
+        return False
+    return all(0 < len(label.encode("utf-8")) <= 63 for label in name.split("."))
+
+
 def build_dns_query_qname(name: Optional[str] = None) -> bytes:
     name = name or "www.example.com"
     header = b"\x12\x34" + b"\x01\x00" + b"\x00\x01" + b"\x00\x00" + b"\x00\x00" + b"\x00\x00"
@@ -874,7 +882,8 @@ def match_banner(raw: bytes) -> str:
 
     text = raw[:4096].decode("latin-1")
     lower = text.lower()
-    if "trying to access mongodb over http" in lower:
+    # MongoDB answers HTTP with one short plain sentence. A long page that quotes it is a web page.
+    if "trying to access mongodb over http" in lower and len(raw) < 512:
         return "MongoDB"
     if text.startswith(("HTTP/1.", "HTTP/2")):
         return "HTTP"
@@ -1584,9 +1593,9 @@ def _rtsp_options_payload(ctx: ProbeCtx) -> bytes:
 def _parse_rtsp(raw: bytes) -> ProbeResult:
     if not raw.startswith(b"RTSP/1.0"):
         return ProbeResult(text=_preview(raw), raw=raw)
-    head = raw.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+    head = re.split(rb"\r?\n\r?\n", raw, 1)[0].decode("latin-1")
     server = ""
-    for line in head.split("\r\n")[1:]:
+    for line in head.splitlines()[1:]:
         name, sep, value = line.partition(":")
         if sep and name.strip().lower() == "server":
             server = value.strip()
@@ -3891,7 +3900,8 @@ def main() -> None:
     scan_udp = False; scan_tcp = True
     if args.udp_only:
         scan_udp = True; scan_tcp = False
-    elif args.udp:
+    elif args.udp or args.udp_ports:
+        # Giving UDP ports is a request to scan UDP, so it turns UDP on next to TCP
         scan_udp = True; scan_tcp = True
 
     # --- URL parsing ---
@@ -3905,9 +3915,8 @@ def main() -> None:
     # If user gave a raw URL, show both original and resolved form
     display_target = args.target if args.target != clean_host else clean_host
 
-    # Override port list if URL contained an explicit port and user didn't specify -p
-    if url_port and not args.ports:
-        args.ports = str(url_port)
+    # A port in the URL names a TCP service, so it replaces only the TCP list
+    url_tcp_ports = [url_port] if url_port and not args.ports else None
 
     try:
         ip = resolve_target(clean_host)
@@ -3918,8 +3927,15 @@ def main() -> None:
     # host_header for HTTP probes: use clean hostname (not raw URL)
     host_header = clean_host
 
+    if args.dns_domain and not _valid_dns_name(args.dns_domain):
+        print("[!] --dns-domain is not a valid domain name")
+        return
     domain_for_query = args.dns_domain if args.dns_domain else (clean_host if "." in clean_host else "www.example.com")
+    if not _valid_dns_name(domain_for_query):
+        domain_for_query = "www.example.com"
     tcp_ports, udp_ports = scan_port_lists(args.ports, args.udp_ports, scan_tcp, scan_udp)
+    if url_tcp_ports and scan_tcp:
+        tcp_ports = url_tcp_ports
     if not tcp_ports and not udp_ports:
         print("[!] No ports to scan.")
         return
@@ -4213,6 +4229,11 @@ def main() -> None:
             print(f"[!] Many no-data ports - upstream SYN-proxy or tarpit likely.")
     if intercept_flagged > 0:
         print(f"[!] ISP intercept suspected: {intercept_flagged} port(s) redirected off-target.")
+    # The warnings from before the scan can scroll away in a long scan, so they are repeated here
+    if proxy_res is not None and proxy_res["suspected"]:
+        print("[!] SYN proxy suspected on the local network, open TCP ports may be fake")
+    if dns_res is not None and dns_res["answered"]:
+        print("[!] The local network answered a DNS query itself, UDP 53 may not be the target")
     if tarpit is not None and scan_tcp and tarpit.stats()["skipped"] > 0:
         print(f"Tarpit: probing skipped on {tarpit.stats()['skipped']} open ports")
     if deep_budget is not None and scan_tcp and deep_budget.stats()["skipped"] > 0:
@@ -4260,6 +4281,8 @@ def main() -> None:
             "duration_s": round(end_time - start_time, 3),
             "summary": summary,
             "ports": ports,
+            "tcp_ports": tcp_ports,
+            "udp_ports": udp_ports,
             "scan_type": scan_type_str,
             "results": sanitized,
             "os_guess": os_guess or {}

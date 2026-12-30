@@ -101,8 +101,9 @@ class DnsInterceptCli(unittest.TestCase):
 
     def test_checks_run_concurrently(self):
         start = time.monotonic()
-        run_main(["--udp", "-p", "53"], dns_sleep=0.4, proxy_sleep=0.4)
-        self.assertLess(time.monotonic() - start, 0.7)
+        run_main(["--udp", "-p", "53"], dns_sleep=0.6, proxy_sleep=0.6)
+        # one after the other would take at least 1.2 s
+        self.assertLess(time.monotonic() - start, 1.0)
 
 
 if __name__ == "__main__":
