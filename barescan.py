@@ -3996,6 +3996,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="do not retry filtered TCP ports once more at the end")
     p.add_argument("--no-proxy-check", action="store_true",
                    help="skip the checks for a local network that answers TCP connections or DNS queries itself")
+    p.add_argument("--no-discovery", action="store_true",
+                   help="with a range target, scan every address instead of only the hosts that answered")
     p.add_argument("--keep-going", action="store_true",
                    help="keep scanning when the target stops answering mid-scan (default is to stop)")
     p.add_argument("--open", action="store_true", help="print only open ports")
@@ -4015,7 +4017,8 @@ def write_json(path: str, out: Dict[str, Any]) -> None:
 
 def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target: str,
               scan_tcp: bool, scan_udp: bool, tcp_ports: List[int], udp_ports: List[int],
-              prechecks: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+              prechecks: Optional[Dict[str, Any]] = None,
+              state: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """
     Scan one address and print its results. Returns the JSON object for the scan when
     --json is given. In a range scan the network checks ran once before, and prechecks
@@ -4260,6 +4263,8 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
 
     end_time = time.time()
     finish_ts = datetime.now(timezone.utc).isoformat()
+    if state is not None:
+        state["interrupted"] = interrupted
 
     # OS guess
     os_guess = os_guess_from_banners(all_banner_texts) if all_banner_texts else None
@@ -4399,6 +4404,65 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
     return None
 
 
+def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_udp: bool) -> None:
+    """
+    Scan a CIDR range. The network checks run once, discovery picks the hosts that answer,
+    and each of them then gets the normal scan in address order, one after another.
+    """
+    tcp_ports, udp_ports = scan_port_lists(args.ports, args.udp_ports, scan_tcp, scan_udp)
+    if not tcp_ports and not udp_ports:
+        print("[!] No ports to scan.")
+        return
+    print(f"Network: {args.target} ({len(ips)} addresses)")
+    domain = args.dns_domain or "www.example.com"
+    prechecks: Dict[str, Any] = {"syn_proxy": None, "dns_intercept": None}
+    hosts: List[Dict[str, Any]] = []
+    up: Dict[str, str] = {}
+    scanned = 0
+    try:
+        if not args.no_proxy_check:
+            if scan_tcp:
+                prechecks["syn_proxy"] = proxy_check(ips[0], pick_proxy_ports(tcp_ports), args.timeout)
+                if prechecks["syn_proxy"]["suspected"]:
+                    print(PROXY_WARNING)
+            if 53 in udp_ports:
+                prechecks["dns_intercept"] = dns_intercept_check(domain, args.timeout)
+                if prechecks["dns_intercept"]["answered"]:
+                    print(DNS_INTERCEPT_WARNING)
+        if args.no_discovery:
+            targets = list(ips)
+        else:
+            # On a network that answers every connection itself, an accepted connection proves nothing.
+            proxy = prechecks["syn_proxy"]
+            up = discover_hosts(ips, args.timeout, trust_open=not (proxy and proxy["suspected"]))
+            targets = list(up)
+            print(f"Hosts up: {len(up)}")
+            if not up:
+                print("No host answered. Use --no-discovery to scan every address anyway.")
+        for ip in targets:
+            label = f"{ip} ({up[ip]})" if ip in up else ip
+            print(f"\n=== {label} ===")
+            state: Dict[str, Any] = {}
+            out = scan_host(args, ip, ip, ip, scan_tcp, scan_udp, tcp_ports, udp_ports,
+                            prechecks=prechecks, state=state)
+            scanned += 1
+            if out is not None:
+                hosts.append(out)
+            if state.get("interrupted"):
+                break
+    except KeyboardInterrupt:
+        print("\n[!] Interrupted by user.")
+    if args.no_discovery:
+        print(f"\nHosts: {len(ips)} addresses, {scanned} scanned")
+    else:
+        print(f"\nHosts: {len(ips)} addresses, {len(up)} up, {scanned} scanned")
+    if args.json:
+        write_json(args.json, {"network": args.target, "addresses": len(ips),
+                               "discovery": {"up": up, "skipped": bool(args.no_discovery)},
+                               "syn_proxy": prechecks["syn_proxy"], "dns_intercept": prechecks["dns_intercept"],
+                               "hosts": hosts})
+
+
 def main() -> None:
     args = build_parser().parse_args()
 
@@ -4432,6 +4496,15 @@ def main() -> None:
     # A bad flag is reported before anything goes on the network, even a name lookup.
     if args.dns_domain is not None and not _valid_dns_name(args.dns_domain):
         print("[!] --dns-domain is not a valid domain name")
+        return
+
+    try:
+        range_ips = parse_cidr(args.target)
+    except ValueError as e:
+        print(e)
+        return
+    if range_ips is not None:
+        scan_range(args, range_ips, scan_tcp, scan_udp)
         return
 
     try:

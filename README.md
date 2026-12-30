@@ -87,7 +87,7 @@ Because of this, scanning the same target from two different vantage points and 
 ## Usage & options (highlights)
 
 ```
-usage: barescan.py target [-p PORTS] [--udp] [--udp-only] [--udp-ports PORTS] [-t TIMEOUT] [-T THREADS] [--no-adaptive] [--probe-all]
+usage: barescan.py target|CIDR [-p PORTS] [--udp] [--udp-only] [--udp-ports PORTS] [-t TIMEOUT] [-T THREADS] [--no-adaptive] [--probe-all]
                          [--fingerprint] [--banner] [--raw] [--retries N] [--deep] [--no-retry-filtered] [--keep-going] [--no-proxy-check]
                          [--open] [--json FILE] [--dns-domain DOMAIN]
 ```
@@ -107,6 +107,7 @@ Key flags:
 - `--probe-all` — keep probing every open port even when a tarpit or SYN proxy is suspected, and lift the `--deep` limit and short wait for silent ports.
 - `--no-retry-filtered` — do not retry filtered TCP ports once more at the end.
 - `--keep-going` — keep scanning when the target stops answering in the middle of a scan.
+- `--no-discovery` — with a range target, scan every address instead of only the hosts that answered discovery.
 - `--no-proxy-check` — skip the checks for a local network that answers TCP connections or DNS queries itself.
 - `--open` — print only open ports to console.
 - `--json` — save full output to specified JSON file.
@@ -133,6 +134,16 @@ Results are printed in port order, so one slow port holds back the lines after i
 BareScan does not open 200 connections at once from the start. It begins with 16 connection attempts in flight. Every attempt belongs to the round in which it was started, and a round is judged only after all of its attempts have finished, so quick answers and slow timeouts are counted together. A round is at least 16 attempts. Until the first slowdown the number of attempts in flight doubles after every normal round, and after that it grows by one per round. It is halved when the share of timed out attempts rises clearly above what the last rounds showed, or when the target answers much more slowly than it did before. Running out of local sockets halves it at once and the affected port is tried again. Rounds that were already running when the number was halved are not used to judge the new pace. It never drops below 4, or below `--threads` if that is smaller, and never exceeds `--threads`.
 
 A target that never answers at all is most likely behind a firewall that drops everything, so its timeouts are not read as congestion. Such a target is scanned with up to 64 attempts in flight. If halving does not bring the timeout share or the answer time down, BareScan treats the new level as the normal behaviour of the target or the path and grows again. Answer times are only taken from the target itself (an accepted connection or a reset), so a nearby router that rejects a few ports quickly does not set the reference. The point of all this is to put less load on slow or lossy links, such as a phone on mobile data or a VPN, and to avoid ports being reported as filtered only because the link was overloaded. The summary line `Concurrency: min A, max B, slowdowns C` and the `concurrency` key in the JSON output show what happened during a scan.
+
+## Scanning a range
+
+The target can also be an IPv4 range in CIDR form, such as `192.168.1.0/24`. Ranges up to 4096 addresses (a /20) are accepted, and a larger one is refused with a request to split it, so that a typing mistake such as `/8` cannot send packets to millions of addresses. The network and broadcast addresses are left out, except in a /31 or /32.
+
+A range scan first looks for hosts that are up. Every address gets one ping and one connection attempt to each of the ports 22, 80, 443 and 445, and a host counts as up when it answers the ping, refuses a connection with a reset, or accepts one. The ping uses the unprivileged ICMP socket that Linux and Android offer, so it needs no root, and where such sockets are not allowed discovery uses the TCP attempts alone. A host behind a firewall that silently drops all of this is not found, and `--no-discovery` scans every address in the range instead. When the SYN proxy check says the local network accepts every connection itself, an accepted connection is not taken as a sign of life and only pings and resets count.
+
+The hosts that are up are then scanned one after another in address order with the normal scan, each in its own block that starts with a line such as `=== 192.168.1.10 (icmp) ===`. Scanning one host at a time keeps the load on the network low, at the cost of a longer run on a busy range. The SYN proxy and DNS checks run once at the start instead of once per host. The run ends with a line such as `Hosts: 254 addresses, 5 up, 5 scanned`. With `--json` the file holds `network`, `addresses`, `discovery` with the hosts that were up and how each was found, the two network checks, and `hosts` with one entry per scanned host in the same layout as a single-target scan. A Ctrl-C stops the run and still writes the hosts that were finished.
+
+A range scan touches every device on the network, so only scan networks that are yours or that you have permission to test. Being connected to a network, such as a public or shared Wi-Fi, is not the same as permission to scan it.
 
 ## Tarpit and SYN proxy detection
 
