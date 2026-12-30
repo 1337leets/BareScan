@@ -1005,8 +1005,9 @@ def _handle_rdp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     RDP does not start with TLS. The client first sends an X.224 Connection
     Request with an RDP_NEG_REQ, the server answers with a Connection Confirm
     naming the security protocol it picked, and only then (for TLS or CredSSP)
-    does the TLS handshake start on the same connection. We stop right after
-    the handshake, so no credentials or CredSSP messages are ever sent.
+    does the TLS handshake start on the same connection. With CredSSP one more
+    message carries only the first NTLM step, and the scan stops at the
+    challenge, so no credentials are ever sent.
     """
     try:
         sock.sendall(RDP_X224_CR)
@@ -1040,6 +1041,17 @@ def _handle_rdp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
                 pass
             if line:
                 res.text += f" TLS {line}"
+            # With CredSSP the first NTLM round trip names the Windows build and the host.
+            if neg.get("selected_code") in (2, 8):
+                try:
+                    ss.sendall(_credssp_negotiate())
+                    reply = _recv_select_wait(ss, max(0.5, ctx.timeout))
+                except (OSError, ValueError):
+                    reply = b""
+                info = parse_ntlm_challenge(reply, prefix="rdp_")
+                if info:
+                    res.extra = info
+                    res.text += " " + _ntlm_summary(info, "rdp_")
         finally:
             try:
                 ss.close()
@@ -1164,7 +1176,7 @@ _NTLMSSP_OID = b"\x06\x0a\x2b\x06\x01\x04\x01\x82\x37\x02\x02\x0a"
 _SPNEGO_OID = b"\x06\x06\x2b\x06\x01\x05\x05\x02"
 _NTLM_FLAGS = (0x00000001 | 0x00000004 | 0x00000200 | 0x00008000 | 0x00080000
                | 0x00800000 | 0x02000000 | 0x20000000 | 0x80000000)
-_NTLM_AV_NAMES = {1: "smb_name", 2: "smb_domain", 3: "smb_dns_name", 4: "smb_dns_domain"}
+_NTLM_AV_NAMES = {1: "name", 2: "domain", 3: "dns_name", 4: "dns_domain"}
 
 # Builds that name one release. A build shared by a client and a server release names both.
 # Releases that came as enablement packages (Windows 10 20H2 to 22H2, Windows 11 23H2 and 25H2) can
@@ -1207,7 +1219,7 @@ def _smb2_session_setup_request(blob: bytes) -> bytes:
     return _nbss_frame(header + body)
 
 
-def parse_ntlm_challenge(blob: bytes) -> Dict[str, str]:
+def parse_ntlm_challenge(blob: bytes, prefix: str = "smb_") -> Dict[str, str]:
     """
     Pick the CHALLENGE message out of a security blob and read its Version field and the
     names in its target info. A build of 0 comes from servers such as Samba that only copy
@@ -1223,8 +1235,8 @@ def parse_ntlm_challenge(blob: bytes) -> Dict[str, str]:
         if flags & 0x02000000 and len(msg) >= 56:
             major, minor, build = struct.unpack("<BBH", msg[48:52])
             if build:
-                out["smb_os"] = windows_release(major, minor, build)
-                out["smb_os_build"] = f"{major}.{minor}.{build}"
+                out[prefix + "os"] = windows_release(major, minor, build)
+                out[prefix + "os_build"] = f"{major}.{minor}.{build}"
         length, _, offset = struct.unpack("<HHI", msg[40:48])
         info = msg[offset:offset + length]
         pos = 0
@@ -1234,11 +1246,29 @@ def parse_ntlm_challenge(blob: bytes) -> Dict[str, str]:
                 break
             value = info[pos + 4:pos + 4 + av_len]
             if av_id in _NTLM_AV_NAMES and len(value) == av_len:
-                out[_NTLM_AV_NAMES[av_id]] = value.decode("utf-16-le", "replace")
+                out[prefix + _NTLM_AV_NAMES[av_id]] = value.decode("utf-16-le", "replace")
             pos += 4 + av_len
     except struct.error:
         pass
     return out
+
+
+def _ntlm_summary(info: Dict[str, str], prefix: str) -> str:
+    parts = [f"os={info[prefix + 'os']} (build {info[prefix + 'os_build']})"] if prefix + "os" in info else []
+    parts += [f"name={info[prefix + 'name']}"] if info.get(prefix + "name") else []
+    # A machine outside a domain reports its own name as the domain.
+    if info.get(prefix + "domain") and info.get(prefix + "domain") != info.get(prefix + "name"):
+        parts.append(f"domain={info[prefix + 'domain']}")
+    return " ".join(parts)
+
+
+def _credssp_negotiate() -> bytes:
+    """
+    The first CredSSP TSRequest (MS-CSSP 2.2.1) with the NTLM NEGOTIATE as its only token.
+    Windows answers with the NTLM challenge, and the scan stops there.
+    """
+    token = _ber(0x30, _ber(0xA0, _ber(0x04, _ntlm_negotiate())))
+    return _ber(0x30, _ber(0xA0, b"\x02\x01\x03") + _ber(0xA1, _ber(0x30, token)))
 
 
 def _smb_ntlm_details(sock: socket.socket, ctx: ProbeCtx) -> Dict[str, str]:
@@ -1256,12 +1286,7 @@ def _smb_probe(sock: socket.socket, ctx: ProbeCtx, netbios: bool) -> ProbeResult
         info = _smb_ntlm_details(sock, ctx)
         if info:
             res.extra = info
-            parts = [f"os={info['smb_os']} (build {info['smb_os_build']})"] if "smb_os" in info else []
-            parts += [f"name={info['smb_name']}"] if info.get("smb_name") else []
-            # A machine outside a domain reports its own name as the domain.
-            if info.get("smb_domain") and info.get("smb_domain") != info.get("smb_name"):
-                parts.append(f"domain={info['smb_domain']}")
-            res.text += " " + " ".join(parts)
+            res.text += " " + _ntlm_summary(info, "smb_")
     if not _smb_needs_fallback(res) or ctx.dial is None:
         return res
     # one more connection: ask in SMB1, the only dialect such servers answer
@@ -2226,7 +2251,9 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
             if r.tls:
                 res.tls = r.tls
             if r.fp and res.service == r.service:
-                res.fp, res.extra = r.fp, r.extra
+                res.fp = r.fp
+            if r.extra and res.service == r.service:
+                res.extra = r.extra
         tls_hint = _hints_tls(res.raw)
         if res.service and not tls_hint:
             return res
@@ -3900,6 +3927,7 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
                         r["probe_summary"] = res.text
                     if res.extra:
                         r.update(res.extra)
+                        r.setdefault("probe_summary", res.text)
                     if res.raw:
                         r["_raw_banner"] = res.raw
                         r["responsive"] = True   # we got real bytes, so there is an application layer
@@ -4104,7 +4132,7 @@ def _os_guess_text(rec: Dict[str, Any], banner_text: str) -> str:
     The text a record adds to the banner OS guess. An SMB summary with host and domain names
     adds nothing, so that a machine called UBUNTU-OLD is not taken for an Ubuntu host.
     """
-    if rec.get("smb_name") or rec.get("smb_domain"):
+    if any(rec.get(k) for k in ("smb_name", "smb_domain", "rdp_name", "rdp_domain")):
         return ""
     return banner_text
 
@@ -4530,11 +4558,12 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
         os_guess = {"os_family": ping["os_family"], "os_distro": "", "os_version": ping["os_hint"],
                     "os_version_note": f"from ping TTL {ping['ttl']}, {hops}"}
     # The build a Windows server reports over SMB is more exact than anything a banner shows.
-    smb_rec = next((r for r in results_map.values() if r and r.get("smb_os_build")), None)
-    if smb_rec:
-        os_guess = {"os_family": "Windows", "os_distro": "Windows",
-                    "os_version": f"{smb_rec['smb_os']} (build {smb_rec['smb_os_build']})",
-                    "os_version_note": "from SMB"}
+    for prefix, source in (("rdp_", "RDP"), ("smb_", "SMB")):
+        win = next((r for r in results_map.values() if r and r.get(prefix + "os_build")), None)
+        if win:
+            os_guess = {"os_family": "Windows", "os_distro": "Windows",
+                        "os_version": f"{win[prefix + 'os']} (build {win[prefix + 'os_build']})",
+                        "os_version_note": f"from {source}"}
     if os_guess:
         family = os_guess.get("os_family", "")
         distro = os_guess.get("os_distro", "")

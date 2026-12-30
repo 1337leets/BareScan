@@ -630,3 +630,29 @@ def smb_ntlm_server(setup_reply: Optional[bytes], dialect: int = 0x0311, netbios
         _drain(sock)
     h.requests = []
     return h
+
+
+def rdp_credssp(challenge: Optional[bytes], selected: int = 2):
+    """RDP server that picks CredSSP, finishes TLS and answers the first TSRequest with an NTLM challenge."""
+    def h(sock, srv):
+        req = sock.recv(64)
+        if not req.startswith(b"\x03\x00"):
+            return
+        sock.sendall(_X224_CC + b"\x02\x1f\x08\x00" + struct.pack("<I", selected))
+        t = srv.wrap_tls(sock)
+        try:
+            t.settimeout(2)
+            try:
+                got = t.recv(4096)
+            except OSError:
+                got = b""
+            h.requests.append(got)
+            if got and challenge is not None:
+                t.sendall(b"\x30\x82" + struct.pack(">H", len(challenge) + 13)
+                          + b"\xa0\x03\x02\x01\x06\xa1\x82" + struct.pack(">H", len(challenge) + 2)
+                          + b"\x04" + bytes([0]) + challenge)
+            _drain(t)
+        finally:
+            t.close()
+    h.requests = []
+    return h

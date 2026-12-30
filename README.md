@@ -15,7 +15,7 @@ Minimal, low-noise network service fingerprinting tool using conservative banner
 - Filtered TCP ports are retried once at the end with fewer connections and a longer timeout, which recovers ports that only lost a packet on a busy link
 - Optional `--deep` mode that tries every probe on ports that stay unidentified
 - SMB dialect and whether signing is required (445, and 139 through a NetBIOS session)
-- Windows version, build, host name and domain from the NTLM challenge an SMB server sends before any login, which is also used for the OS guess
+- Windows version, build, host name and domain from the NTLM challenge an SMB or RDP server sends before any login, which is also used for the OS guess
 - A rough operating system hint from the TTL of a ping reply, used only when nothing better is known
 - Microsoft SQL Server version, release year and encryption setting from the TDS pre-login reply
 - LDAP and LDAPS root DSE read without a bind, which shows Active Directory, the domain and the host name
@@ -185,7 +185,7 @@ On a silent port these extra probes also wait about half a second for each answe
 
 On the ports where HTTP is expected (80, 443, 8000, 8080, 8443, 8888, 9200 and the Docker API on 2375) the HTTP request waits up to three times the timeout for its answer, but never more than 3 seconds or less than the timeout itself. A site that builds its front page on every request can take longer than one second to answer, and with the short wait such a port showed up as plain TLS or was only named after extra connections. A fast server is not slowed down, because the wait ends as soon as the answer arrives. Other ports keep the short wait, so a network that accepts every connection does not slow the whole scan down.
 
-Known TLS ports (443, 8443, 993, 995) start with TLS directly and fall back to plain text if the handshake fails. In the default mode a port costs at most three connections. Probes never send credentials or try to log in, and RDP stops right after the TLS handshake.
+Known TLS ports (443, 8443, 993, 995) start with TLS directly and fall back to plain text if the handshake fails. In the default mode a port costs at most three connections. Probes never send credentials or try to log in. RDP stops after the TLS handshake, or with CredSSP after the NTLM challenge described below.
 
 The probes live in one table (`PROBES` in `barescan.py`), so adding a service means adding one row with its payload, its usual ports and a matcher for the reply.
 
@@ -202,6 +202,7 @@ Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for S
 - Telnet servers start with IAC option negotiation. BareScan reads that first burst without answering it, removes the IAC commands to find any text banner, and otherwise guesses the server from the set of options it offered. For example the Windows telnet service asks for AUTHENTICATION and NEW-ENVIRON, which Unix telnetd usually does not.
 - SMB: one SMB2 NEGOTIATE offering dialects 2.0.2 to 3.1.1. On 139 a NetBIOS session request comes first. Servers that only speak SMB1 tend to drop that request or answer it with an error, so in that case one SMB1 NEGOTIATE follows on a second connection. Neither of them is followed by a login, so nothing is authenticated.
 - SMB and Windows: after the negotiate, the same connection carries one SESSION_SETUP with only the first NTLM message. Windows answers it with a challenge that holds its version number and its host and domain names, and BareScan closes the connection right there, so no second NTLM message and no credentials are ever sent. Well-known build numbers are shown with their release name, for example 19045 as Windows 10 22H2, and an unknown build only with its number. Releases that came as an update on top of an earlier one, such as Windows 10 20H2 to 22H2, can report the build of the release below them, so such a base build is shown as a range, for example 19041 as Windows 10 2004 to 22H2. Servers that report build 0, as Samba does, are not given a Windows version.
+- RDP and Windows: when the server picks CredSSP (Network Level Authentication), the TLS session carries one CredSSP message with only the first NTLM step, the same one the SMB probe sends, and BareScan closes the connection at the challenge. The fields are named `rdp_os`, `rdp_os_build`, `rdp_name`, `rdp_domain`, `rdp_dns_name` and `rdp_dns_domain`. A server that only offers TLS or classic RDP security gets no such message. For the OS guess an SMB answer comes first, then RDP, then banners, then the ping TTL.
 - MSSQL: one TDS PRELOGIN packet. The reply carries the server version and encryption setting before any login.
 - LDAP: an anonymous search of the root DSE followed by an unbind. No bind request is sent. On 636 the same search runs inside TLS.
 - Oracle: a TNS CONNECT that asks only for the listener version. Newer listeners refuse it but still include an encoded version number, which BareScan decodes.
