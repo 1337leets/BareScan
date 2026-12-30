@@ -26,6 +26,7 @@ import argparse
 import base64
 import concurrent.futures
 import errno
+import ipaddress
 import json
 import math
 import os
@@ -148,6 +149,30 @@ def scan_port_lists(ports_spec: str, udp_spec: Optional[str], scan_tcp: bool,
     else:
         udp = sorted(UDP_PORTS)
     return tcp, udp
+
+MAX_CIDR_ADDRESSES = 4096
+_CIDR_LIKE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}/\S+$")
+
+
+def parse_cidr(target: str) -> Optional[List[str]]:
+    """
+    Expand an IPv4 range such as 192.168.1.0/24 into its host addresses, leaving out the
+    network and broadcast address. Anything that does not look like an IPv4 range gives
+    None, so hostnames, URLs and single addresses keep working as before.
+    """
+    if not _CIDR_LIKE.match(target.strip()):
+        return None
+    try:
+        net = ipaddress.IPv4Network(target.strip(), strict=False)
+    except ValueError:
+        raise ValueError(f"[!] Not a valid IPv4 range: {target}")
+    if net.num_addresses > MAX_CIDR_ADDRESSES:
+        raise ValueError("[!] Ranges larger than /20 (4096 addresses) are not scanned. "
+                         "Split the range into smaller parts.")
+    # Older Pythons give no hosts for /32 and leave both ends out of a /31, so those are listed whole.
+    addrs = net if net.prefixlen >= 31 else net.hosts()
+    return [str(ip) for ip in addrs]
+
 
 def _parse_timeout(value: str) -> float:
     """Parse timeout; accept '.' or ',' decimal separator and require >0."""
