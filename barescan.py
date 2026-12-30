@@ -3970,7 +3970,7 @@ def render_record(rec: Dict[str, Any], args: argparse.Namespace, clean_host: str
     return format_line(rec, show_preview_flag, console_preview)
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Ordered TCP/UDP scanner with fingerprint and banner options.")
     p.add_argument("target", help="domain or IP")
     p.add_argument("-p", "--ports", default="", help="comma list or range e.g. '22,80' or '1-1024' (default: common set)")
@@ -4001,58 +4001,32 @@ def main() -> None:
     p.add_argument("--open", action="store_true", help="print only open ports")
     p.add_argument("--json", help="write results to JSON file")
     p.add_argument("--dns-domain", default=None, help="custom domain used for UDP/53 queries (overrides using target if specified)")
-    args = p.parse_args()
+    return p
 
-    scan_udp = False; scan_tcp = True
-    if args.udp_only:
-        scan_udp = True; scan_tcp = False
-    elif args.udp or args.udp_ports:
-        # Giving UDP ports is a request to scan UDP, so it turns UDP on next to TCP.
-        scan_udp = True; scan_tcp = True
 
-    # --- URL parsing ---
-    # args.target may be a full URL (https://example.com), plain host, or IP.
-    # Extract clean host, scheme, and any explicit port from the URL.
-    parsed = parse_target_url(args.target)
-    clean_host = parsed["host"]          # e.g. "google.com"
-    url_scheme = parsed["scheme"]        # "https" | "http" | ""
-    url_port   = parsed["port"]          # int or None
-
-    # If user gave a raw URL, show both original and resolved form
-    display_target = args.target if args.target != clean_host else clean_host
-
-    # A port in an http or https URL names a web service, so in a TCP+UDP scan it replaces only
-    # the TCP list. A bare host:port, or any port in a UDP-only scan, works like -p.
-    url_tcp_ports = None
-    if url_port and not args.ports:
-        if url_scheme and not args.udp_only:
-            url_tcp_ports = [url_port]
-        else:
-            args.ports = str(url_port)
-
-    # A bad flag is reported before anything goes on the network, even a name lookup.
-    if args.dns_domain is not None and not _valid_dns_name(args.dns_domain):
-        print("[!] --dns-domain is not a valid domain name")
-        return
-
+def write_json(path: str, out: Dict[str, Any]) -> None:
     try:
-        ip = resolve_target(clean_host)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False, indent=2)
+        print(f"Results written to {path}")
     except Exception as e:
-        print(f"[!] Could not resolve target: {e}")
-        return
+        print(f"[!] JSON write failed: {e}")
 
+
+def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target: str,
+              scan_tcp: bool, scan_udp: bool, tcp_ports: List[int], udp_ports: List[int],
+              prechecks: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """
+    Scan one address and print its results. Returns the JSON object for the scan when
+    --json is given. In a range scan the network checks ran once before, and prechecks
+    carries their results so that they are neither repeated nor printed again.
+    """
     # host_header for HTTP probes: use clean hostname (not raw URL)
     host_header = clean_host
 
     domain_for_query = args.dns_domain if args.dns_domain else (clean_host if "." in clean_host else "www.example.com")
     if not _valid_dns_name(domain_for_query):
         domain_for_query = "www.example.com"
-    tcp_ports, udp_ports = scan_port_lists(args.ports, args.udp_ports, scan_tcp, scan_udp)
-    if url_tcp_ports and scan_tcp:
-        tcp_ports = url_tcp_ports
-    if not tcp_ports and not udp_ports:
-        print("[!] No ports to scan.")
-        return
     ports = sorted(set(tcp_ports) | set(udp_ports))
 
     ordered_keys = []
@@ -4125,12 +4099,14 @@ def main() -> None:
         # The DNS check runs in its own thread, so that it overlaps with the proxy check when TCP is scanned too.
         dns_box: Dict[str, Any] = {}
         dns_thread = None
-        if 53 in udp_ports and not args.no_proxy_check:
+        if prechecks is not None:
+            proxy_res, dns_res = prechecks.get("syn_proxy"), prechecks.get("dns_intercept")
+        if 53 in udp_ports and not args.no_proxy_check and prechecks is None:
             dns_thread = threading.Thread(
                 target=lambda: dns_box.update(res=dns_intercept_check(domain_for_query, args.timeout)),
                 daemon=True)
             dns_thread.start()
-        if scan_tcp and not args.no_proxy_check:
+        if scan_tcp and not args.no_proxy_check and prechecks is None:
             proxy_res = proxy_check(ip, pick_proxy_ports(tcp_ports), args.timeout)
             if proxy_res["suspected"]:
                 print(PROXY_WARNING)
@@ -4419,12 +4395,61 @@ def main() -> None:
             out["dns_intercept"] = dns_res
         if silence is not None and silence.stats()["checks"] > 0:
             out["silence"] = dict(silence.stats(), not_scanned=not_scanned)
-        try:
-            with open(args.json, "w", encoding="utf-8") as f:
-                json.dump(out, f, ensure_ascii=False, indent=2)
-            print(f"Results written to {args.json}")
-        except Exception as e:
-            print(f"[!] JSON write failed: {e}")
+        return out
+    return None
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+
+    scan_udp = False; scan_tcp = True
+    if args.udp_only:
+        scan_udp = True; scan_tcp = False
+    elif args.udp or args.udp_ports:
+        # Giving UDP ports is a request to scan UDP, so it turns UDP on next to TCP.
+        scan_udp = True; scan_tcp = True
+
+    # --- URL parsing ---
+    # args.target may be a full URL (https://example.com), plain host, or IP.
+    # Extract clean host, scheme, and any explicit port from the URL.
+    parsed = parse_target_url(args.target)
+    clean_host = parsed["host"]          # e.g. "google.com"
+    url_scheme = parsed["scheme"]        # "https" | "http" | ""
+    url_port   = parsed["port"]          # int or None
+
+    # If user gave a raw URL, show both original and resolved form
+    display_target = args.target if args.target != clean_host else clean_host
+
+    # A port in an http or https URL names a web service, so in a TCP+UDP scan it replaces only
+    # the TCP list. A bare host:port, or any port in a UDP-only scan, works like -p.
+    url_tcp_ports = None
+    if url_port and not args.ports:
+        if url_scheme and not args.udp_only:
+            url_tcp_ports = [url_port]
+        else:
+            args.ports = str(url_port)
+
+    # A bad flag is reported before anything goes on the network, even a name lookup.
+    if args.dns_domain is not None and not _valid_dns_name(args.dns_domain):
+        print("[!] --dns-domain is not a valid domain name")
+        return
+
+    try:
+        ip = resolve_target(clean_host)
+    except Exception as e:
+        print(f"[!] Could not resolve target: {e}")
+        return
+
+    tcp_ports, udp_ports = scan_port_lists(args.ports, args.udp_ports, scan_tcp, scan_udp)
+    if url_tcp_ports and scan_tcp:
+        tcp_ports = url_tcp_ports
+    if not tcp_ports and not udp_ports:
+        print("[!] No ports to scan.")
+        return
+
+    out = scan_host(args, ip, clean_host, display_target, scan_tcp, scan_udp, tcp_ports, udp_ports)
+    if args.json and out is not None:
+        write_json(args.json, out)
 
 if __name__ == "__main__":
     main()
