@@ -947,7 +947,7 @@ def match_banner(raw: bytes) -> str:
         return "POP3"
     if text.startswith(("* OK", "* PREAUTH")):
         return "IMAP"
-    if "redis_version" in lower or text.startswith(("-NOAUTH", "-ERR", "-DENIED")):
+    if "redis_version" in lower or text.startswith(("-NOAUTH", "-ERR", "-DENIED", "-NOPERM", "-LOADING")):
         return "Redis"
     return ""
 
@@ -2089,17 +2089,28 @@ def _parse_redis(raw: bytes) -> ProbeResult:
     fp = {"fp_service": "Redis", "fp_product": "Redis", "fp_version": ""}
     m = re.search(r"\bredis_version:([0-9][\w.\-]*)", text)
     if m:
-        fp["fp_version"] = m.group(1)
+        product, version = "Redis", m.group(1)
+        # Valkey and Dragonfly speak the same protocol and also send a redis_version line.
+        for name, key in (("Valkey", "valkey_version"), ("Dragonfly", "dragonfly_version")):
+            other = re.search(rf"\b{key}:(?:df-)?v?([0-9][\w.\-]*)", text)
+            if other:
+                product, version = name, other.group(1)
+        fp.update(fp_product=product, fp_version=version)
         mode = re.search(r"\bredis_mode:(\w+)", text)
-        summary = f"Redis {m.group(1)}" + (f" mode={mode.group(1)}" if mode else "")
+        summary = f"{product} {version}" + (f" mode={mode.group(1)}" if mode else "")
         return ProbeResult(service="Redis", text=summary, raw=raw, fp=fp)
     if text.startswith("-NOAUTH"):
         return ProbeResult(service="Redis", text="Redis (authentication required)", raw=raw, fp=fp)
     if text.startswith("-DENIED"):
         return ProbeResult(service="Redis", text="Redis (protected mode, remote clients refused)", raw=raw, fp=fp)
+    if text.startswith("-NOPERM"):
+        return ProbeResult(service="Redis", text="Redis (INFO not allowed for this user)", raw=raw, fp=fp)
+    if text.startswith("-LOADING"):
+        return ProbeResult(service="Redis", text="Redis (loading its dataset)", raw=raw, fp=fp)
     if text.startswith("-ERR"):
         return ProbeResult(service="Redis", text="Redis", raw=raw, fp=fp)
-    return ProbeResult(text=_preview(raw), raw=raw)
+    # Something else on the port, such as a web server, is still named from its reply.
+    return ProbeResult(service=match_banner(raw) if raw else "", text=_preview(raw), raw=raw)
 
 
 def _handle_redis(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
@@ -2110,8 +2121,8 @@ def _handle_redis(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return _parse_redis(_recv_frame(sock, max(0.5, ctx.timeout), _redis_bulk_len))
 
 
-# When --deep names a service through another probe's reply, this probe asks the question that
-# gives the version, as when Redis answers an SMTP EHLO with -ERR.
+# When another probe's reply already names a service, as when Redis answers an HTTP request
+# with -ERR, this probe then asks the question that gives the version.
 _FOLLOW_UP_PROBES = {"Redis": "redis-info"}
 
 PROBES: List[Probe] = [
@@ -3564,9 +3575,10 @@ PROXY_CHECK_PORTS = 2
 PROXY_CHECK_RANGE = (40000, 65000)
 PROXY_DATA_WAIT = 0.5
 
-ACCEPT_ALL_NOTICE = ("[!] Two random high ports on the target accepted a connection and answered a request, "
-                     "so the target itself accepts every port, and the open ports below say little "
-                     "about which services really run there.")
+ACCEPT_ALL_NOTICE = ("[!] Two random high ports on the target accepted a connection and answered. "
+                     "The target, or something on the way to it such as a login page on public Wi-Fi, "
+                     "accepts every port, so the open ports below say little about which services "
+                     "really run there.")
 PROXY_WARNING = ("[!] Two random high ports on the target accepted a connection and sent nothing. "
                  "The local network probably answers every TCP connection itself (SYN proxy), "
                  "so open ports below may be fake. Try another network.")
@@ -3584,8 +3596,11 @@ def pick_proxy_ports(scan_ports: List[int], n: int = PROXY_CHECK_PORTS,
     return rng.sample(free, n)
 
 
-def _proxy_probe(ip: str, port: int, timeout: float) -> str:
-    """One connect: silent_open, data, closed or timeout."""
+def _proxy_probe(ip: str, port: int, timeout: float, answers: Optional[List[str]] = None) -> str:
+    """
+    One connect: silent_open, data, answered, closed or timeout. The first line of any reply
+    goes into answers, so that a login page redirect on public Wi-Fi can be seen in the JSON.
+    """
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.settimeout(timeout)
@@ -3600,6 +3615,8 @@ def _proxy_probe(ip: str, port: int, timeout: float) -> str:
         try:
             data = _recv_select_wait(s, PROXY_DATA_WAIT)
             if data:
+                if answers is not None:
+                    answers.append(_readable(data.split(b"\r\n", 1)[0][:200]))
                 return "data"
             # Many real services wait for the client, so one small request follows. A network
             # that fakes the handshake has no server behind it, and nothing comes back.
@@ -3607,6 +3624,8 @@ def _proxy_probe(ip: str, port: int, timeout: float) -> str:
             data = _recv_select_wait(s, PROXY_DATA_WAIT)
         except (OSError, ValueError):
             data = b""
+        if data and answers is not None:
+            answers.append(_readable(data.split(b"\r\n", 1)[0][:200]))
         return "answered" if data else "silent_open"
     finally:
         try:
@@ -3621,10 +3640,11 @@ def proxy_check(ip: str, ports: List[int], timeout: float) -> Dict[str, Any]:
     request, and accepts_all when every one answered, which points at the target itself.
     """
     results: List[str] = ["closed"] * len(ports)
+    answer_lists: List[List[str]] = [[] for _ in ports]
 
     def run(i: int, port: int) -> None:
         try:
-            results[i] = _proxy_probe(ip, port, timeout)
+            results[i] = _proxy_probe(ip, port, timeout, answer_lists[i])
         except Exception:
             results[i] = "closed"
 
@@ -3635,7 +3655,9 @@ def proxy_check(ip: str, ports: List[int], timeout: float) -> Dict[str, Any]:
         t.join()
     suspected = bool(ports) and all(r == "silent_open" for r in results)
     accepts_all = bool(ports) and all(r in ("data", "answered") for r in results)
-    return {"ports": list(ports), "results": results, "suspected": suspected, "accepts_all": accepts_all}
+    answers = [a for lst in answer_lists for a in lst]
+    return {"ports": list(ports), "results": results, "suspected": suspected, "accepts_all": accepts_all,
+            "answers": answers}
 
 
 # ------------------------
@@ -4789,6 +4811,8 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
     if proxy_res is not None and proxy_res["suspected"] and prechecks is None:
         print("[!] The local network probably answers every TCP connection itself (SYN proxy), "
               "so open TCP ports may be fake")
+    elif proxy_res is not None and proxy_res.get("accepts_all") and prechecks is None:
+        print("[!] The target, or something on the way to it, accepts every port, so open TCP ports say little")
     udp53 = results_map.get(("udp", 53))
     if dns_res is not None and dns_res["answered"] and udp53 and udp53.get("state") == "open":
         print("[!] The local network answered a DNS query itself, so a UDP 53 answer may not come from the target")

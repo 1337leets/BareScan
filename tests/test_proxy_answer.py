@@ -32,6 +32,8 @@ class ProxyAnswer(unittest.TestCase):
             res = barescan.proxy_check("127.0.0.1", [a.port, b.port], 1.0)
         self.assertFalse(res["suspected"])
         self.assertTrue(res["accepts_all"])
+        # The first line of each answer is kept, so a captive portal redirect can be seen in the JSON.
+        self.assertEqual(res["answers"], ["HTTP/1.1 200 OK", "HTTP/1.1 200 OK"])
 
     def test_silent_pair_is_still_suspected_and_runs_in_parallel(self):
         with FakeServer(silent) as a, FakeServer(silent) as b:
@@ -47,7 +49,10 @@ class ProxyAnswer(unittest.TestCase):
         out, _ = Run(proxy_result={"results": ["answered"] * 2, "suspected": False,
                                    "accepts_all": True})("127.0.0.1")
         self.assertIn(barescan.ACCEPT_ALL_NOTICE, out)
+        self.assertIn("or something on the way to it", barescan.ACCEPT_ALL_NOTICE)
         self.assertNotIn("SYN proxy", out)
+        summary = out.split("--- Scan summary ---")[1]
+        self.assertIn("[!] The target, or something on the way to it, accepts every port", summary)
 
 
 if __name__ == "__main__":
