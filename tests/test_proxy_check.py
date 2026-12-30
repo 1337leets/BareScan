@@ -65,8 +65,8 @@ class ProxyCheck(unittest.TestCase):
             start = time.monotonic()
             barescan.proxy_check("127.0.0.1", [a.port, b.port], 1.0)
             elapsed = time.monotonic() - start
-        # one silent port costs about PROXY_DATA_WAIT, two in a row would take twice that
-        self.assertLess(elapsed, barescan.PROXY_DATA_WAIT * 1.8)
+        # a silent port waits twice (before and after the request), two in a row would take four waits
+        self.assertLess(elapsed, barescan.PROXY_DATA_WAIT * 3.2)
 
 
 def run_main(check_ports, *extra):

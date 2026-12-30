@@ -3564,6 +3564,9 @@ PROXY_CHECK_PORTS = 2
 PROXY_CHECK_RANGE = (40000, 65000)
 PROXY_DATA_WAIT = 0.5
 
+ACCEPT_ALL_NOTICE = ("[!] Two random high ports on the target accepted a connection and answered a request, "
+                     "so the target itself accepts every port, and the open ports below say little "
+                     "about which services really run there.")
 PROXY_WARNING = ("[!] Two random high ports on the target accepted a connection and sent nothing. "
                  "The local network probably answers every TCP connection itself (SYN proxy), "
                  "so open ports below may be fake. Try another network.")
@@ -3596,9 +3599,15 @@ def _proxy_probe(ip: str, port: int, timeout: float) -> str:
             return "timeout" if _connect_outcome(err) == "timeout" else "closed"
         try:
             data = _recv_select_wait(s, PROXY_DATA_WAIT)
+            if data:
+                return "data"
+            # Many real services wait for the client, so one small request follows. A network
+            # that fakes the handshake has no server behind it, and nothing comes back.
+            s.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            data = _recv_select_wait(s, PROXY_DATA_WAIT)
         except (OSError, ValueError):
             data = b""
-        return "data" if data else "silent_open"
+        return "answered" if data else "silent_open"
     finally:
         try:
             s.close()
@@ -3607,7 +3616,10 @@ def _proxy_probe(ip: str, port: int, timeout: float) -> str:
 
 
 def proxy_check(ip: str, ports: List[int], timeout: float) -> Dict[str, Any]:
-    """Probe the ports in parallel. Suspected when every one accepted and stayed silent."""
+    """
+    Probe the ports in parallel. Suspected when every one accepted and stayed silent even after a
+    request, and accepts_all when every one answered, which points at the target itself.
+    """
     results: List[str] = ["closed"] * len(ports)
 
     def run(i: int, port: int) -> None:
@@ -3622,7 +3634,8 @@ def proxy_check(ip: str, ports: List[int], timeout: float) -> Dict[str, Any]:
     for t in threads:
         t.join()
     suspected = bool(ports) and all(r == "silent_open" for r in results)
-    return {"ports": list(ports), "results": results, "suspected": suspected}
+    accepts_all = bool(ports) and all(r in ("data", "answered") for r in results)
+    return {"ports": list(ports), "results": results, "suspected": suspected, "accepts_all": accepts_all}
 
 
 # ------------------------
@@ -4532,6 +4545,8 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
             proxy_res = proxy_check(ip, pick_proxy_ports(tcp_ports), args.timeout)
             if proxy_res["suspected"]:
                 print(PROXY_WARNING)
+            elif proxy_res.get("accepts_all"):
+                print(ACCEPT_ALL_NOTICE)
         if dns_thread is not None:
             dns_thread.join()
             dns_res = dns_box.get("res")
@@ -4876,6 +4891,8 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
                 prechecks["syn_proxy"] = proxy_check(ips[0], pick_proxy_ports(tcp_ports), args.timeout)
                 if prechecks["syn_proxy"]["suspected"]:
                     print(PROXY_WARNING)
+                elif prechecks["syn_proxy"].get("accepts_all"):
+                    print(ACCEPT_ALL_NOTICE)
             if 53 in udp_ports:
                 prechecks["dns_intercept"] = dns_intercept_check(domain, args.timeout)
                 if prechecks["dns_intercept"]["answered"]:

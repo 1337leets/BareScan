@@ -18,8 +18,9 @@ def rec(proto, ip, port, state):
 
 class Run:
     def __init__(self, up=None, scan_host=None, proxy_suspected=False, discover=None, tcp_state=None, local=None,
-                 retry=False):
+                 retry=False, proxy_result=None):
         self.retry = retry
+        self.proxy_result = proxy_result
         self.discover = discover
         self.tcp_state = tcp_state or (lambda ip, port: "closed")
         self.local = local
@@ -33,6 +34,8 @@ class Run:
     def __call__(self, *args):
         def proxy(ip, ports, timeout):
             self.proxy_calls.append(ip)
+            if self.proxy_result is not None:
+                return dict(self.proxy_result, ports=list(ports))
             return {"ports": list(ports), "results": [], "suspected": self.proxy_suspected}
 
         def discover(ips, timeout, trust_open=True, found=None, progress=None, ttls=None, use_icmp=True):
