@@ -275,21 +275,32 @@ def _parse_mysql_handshake_raw(raw: bytes) -> dict:
         pass
     return {}
 
-def _valid_dns_name(name: str) -> bool:
-    """A DNS name has labels of 1 to 63 bytes and is at most 253 characters long."""
+def _dns_wire_labels(name: str) -> Optional[List[bytes]]:
+    """
+    Split a name into the labels a query carries. A trailing dot is dropped, and a name
+    with non-ASCII letters is sent in its punycode form, as resolvers expect. Returns None
+    for a name that cannot be sent, such as an empty label or one over 63 bytes.
+    """
     name = name.rstrip(".")
-    if not name or len(name) > 253:
-        return False
-    return all(0 < len(label.encode("utf-8")) <= 63 for label in name.split("."))
+    if not name:
+        return None
+    try:
+        labels = [label.encode("idna") for label in name.split(".")]
+    except UnicodeError:
+        return None
+    if any(not 0 < len(label) <= 63 for label in labels) or sum(len(x) + 1 for x in labels) + 1 > 255:
+        return None
+    return labels
+
+
+def _valid_dns_name(name: str) -> bool:
+    return _dns_wire_labels(name) is not None
 
 
 def build_dns_query_qname(name: Optional[str] = None) -> bytes:
-    name = name or "www.example.com"
+    labels = _dns_wire_labels(name or "") or _dns_wire_labels("www.example.com")
     header = b"\x12\x34" + b"\x01\x00" + b"\x00\x01" + b"\x00\x00" + b"\x00\x00" + b"\x00\x00"
-    qname = b""
-    for label in name.split("."):
-        qname += bytes([len(label)]) + label.encode()
-    qname += b"\x00"
+    qname = b"".join(bytes([len(label)]) + label for label in labels) + b"\x00"
     return header + qname + b"\x00\x01\x00\x01"
 
 def _parse_ntp_response(data: bytes) -> Dict[str, Any]:
@@ -3924,6 +3935,11 @@ def main() -> None:
         else:
             args.ports = str(url_port)
 
+    # A bad flag is reported before anything goes on the network, even a name lookup.
+    if args.dns_domain is not None and not _valid_dns_name(args.dns_domain):
+        print("[!] --dns-domain is not a valid domain name")
+        return
+
     try:
         ip = resolve_target(clean_host)
     except Exception as e:
@@ -3933,9 +3949,6 @@ def main() -> None:
     # host_header for HTTP probes: use clean hostname (not raw URL)
     host_header = clean_host
 
-    if args.dns_domain and not _valid_dns_name(args.dns_domain):
-        print("[!] --dns-domain is not a valid domain name")
-        return
     domain_for_query = args.dns_domain if args.dns_domain else (clean_host if "." in clean_host else "www.example.com")
     if not _valid_dns_name(domain_for_query):
         domain_for_query = "www.example.com"
