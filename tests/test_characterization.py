@@ -70,7 +70,7 @@ class StandardPorts(unittest.TestCase):
         self.check(6379, reply_after(b"INFO", b"$20\r\n# Server\r\nredis_version:7.2.4\r\n"), "Redis 7.2.4")
 
     def test_vnc_standard_port(self):
-        self.check(5900, banner(b"RFB 003.008\n"), "RFB 003.008")
+        self.check(5900, banner(b"RFB 003.008\n"), "VNC 3.8")
 
     def test_postgres_standard_port(self):
         self.check(5432, postgres_ssl(b"N"), "Postgres ssl=no")

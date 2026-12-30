@@ -2154,6 +2154,65 @@ def _handle_epmd(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     # epmd closes the connection after the list, so the read ends there or at the timeout.
     return _parse_epmd(_recv_frame(sock, max(0.5, ctx.timeout), lambda buf: None))
 
+# ------------------------
+# VNC (RFB): security types
+# ------------------------
+# After the server's version line the client answers with its own, and the server then lists
+# the security types it accepts. "None" means anyone who reaches the port sees the desktop.
+# No type is picked, so nothing is authenticated.
+
+_VNC_TYPES = {1: "None", 2: "VNC", 5: "RA2", 6: "RA2ne", 16: "Tight", 17: "Ultra", 18: "TLS",
+              19: "VeNCrypt", 30: "Apple"}
+
+
+def _vnc_version(banner: bytes) -> Optional[Tuple[int, int]]:
+    m = re.match(rb"RFB (\d{3})\.(\d{3})", banner)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _vnc_security_text(data: bytes, version: Tuple[int, int]) -> str:
+    def reason(buf: bytes) -> str:
+        n = int.from_bytes(buf[:4], "big") if len(buf) >= 4 else 0
+        return "refused: " + _readable(buf[4:4 + n]) if n else "refused"
+    try:
+        if version < (3, 7):
+            if len(data) < 4:
+                return ""
+            kind = int.from_bytes(data[:4], "big")
+            if kind == 0:
+                return reason(data[4:])
+            names = [_VNC_TYPES.get(kind, str(kind))]
+        else:
+            if not data:
+                return ""
+            if data[0] == 0:
+                return reason(data[1:])
+            names = [_VNC_TYPES.get(t, str(t)) for t in data[1:1 + data[0]]]
+            if not names:
+                return ""
+    except (IndexError, ValueError):
+        return ""
+    text = "security=" + ",".join(names)
+    return text + " (no password)" if "None" in names else text
+
+
+def _vnc_details(sock: socket.socket, banner: bytes, ctx: ProbeCtx) -> Optional[ProbeResult]:
+    version = _vnc_version(banner)
+    if version is None:
+        return None
+    # The client answers with the highest version it knows that the server also speaks.
+    minor = 8 if version >= (3, 8) else 7 if version >= (3, 7) else 3
+    try:
+        sock.sendall(b"RFB 003.%03d\n" % minor)
+        data = _recv_select_wait(sock, max(0.5, ctx.timeout))
+    except (OSError, ValueError):
+        return None
+    shown = f"{version[0]}.{version[1]}"
+    detail = _vnc_security_text(data, (3, minor))
+    text = f"VNC {shown}" + (f" {detail}" if detail else "")
+    return ProbeResult(service="VNC", probe="null", text=text, raw=(banner + data)[:MAX_BANNER_BYTES],
+                       fp={"fp_service": "VNC", "fp_product": "VNC", "fp_version": shown})
+
 # When another probe's reply already names a service, as when Redis answers an HTTP request
 # with -ERR or MongoDB with its plain text note, this probe then asks the question that gives
 # the version.
@@ -2416,6 +2475,11 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
         prio = priority_probe(port)
         if raw:
             res.raw, res.text, res.service, res.probe = raw, _preview(raw), match_banner(raw), "null"
+            if res.service == "VNC":
+                vnc = _vnc_details(sock, raw, ctx)
+                if vnc is not None:
+                    res.text, res.raw, res.fp = vnc.text, vnc.raw, vnc.fp
+                return res
             if res.service and prio.name not in _DETAIL_PROBES:
                 return res
 
