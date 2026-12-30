@@ -17,8 +17,10 @@ def rec(proto, ip, port, state):
 
 
 class Run:
-    def __init__(self, up=None, scan_host=None, proxy_suspected=False, discover=None):
+    def __init__(self, up=None, scan_host=None, proxy_suspected=False, discover=None, tcp_state=None, local=None):
         self.discover = discover
+        self.tcp_state = tcp_state or (lambda ip, port: "closed")
+        self.local = local
         self.up = up if up is not None else {}
         self.scan_host = scan_host
         self.proxy_suspected = proxy_suspected
@@ -31,7 +33,7 @@ class Run:
             self.proxy_calls.append(ip)
             return {"ports": list(ports), "results": [], "suspected": self.proxy_suspected}
 
-        def discover(ips, timeout, trust_open=True, found=None):
+        def discover(ips, timeout, trust_open=True, found=None, progress=None):
             self.discovery_calls.append((len(ips), trust_open))
             if self.discover is not None:
                 return self.discover(ips, timeout, trust_open, found)
@@ -42,7 +44,7 @@ class Run:
 
         def tcp(ip, port, *a, **k):
             self.scanned.append(ip)
-            return rec("tcp", ip, port, "closed")
+            return rec("tcp", ip, port, self.tcp_state(ip, port))
 
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "o.json")
@@ -51,7 +53,8 @@ class Run:
             patches = [mock.patch.object(sys, "argv", argv),
                        mock.patch.object(barescan, "proxy_check", proxy),
                        mock.patch.object(barescan, "discover_hosts", discover),
-                       mock.patch.object(barescan, "tcp_scan_one", tcp)]
+                       mock.patch.object(barescan, "tcp_scan_one", tcp),
+                       mock.patch.object(barescan, "_local_address_for", lambda ip: self.local)]
             if self.scan_host is not None:
                 patches.append(mock.patch.object(barescan, "scan_host", self.scan_host))
             with contextlib.ExitStack() as st:

@@ -25,6 +25,8 @@ __version__ = "0.3.0"
 import argparse
 import base64
 import concurrent.futures
+import io
+import contextlib
 import errno
 import ipaddress
 import json
@@ -3362,6 +3364,9 @@ def icmp_echo(ip: str, timeout: float) -> Optional[bool]:
         s.settimeout(timeout)
         s.sendto(b"\x08\x00\x00\x00\x00\x00\x00\x01barescan", (ip, 0))
         data, _ = s.recvfrom(1024)
+        # macOS hands back the IP header too, Linux only the ICMP message.
+        if len(data) >= 20 and data[0] >> 4 == 4:
+            data = data[(data[0] & 0x0F) * 4:]
         return bool(data) and data[0] == 0
     except OSError:
         return False
@@ -3386,8 +3391,24 @@ def _discovery_connect(ip: str, port: int, timeout: float) -> str:
     return "reset" if err == errno.ECONNREFUSED else "none"
 
 
+def _local_address_for(ip: str) -> Optional[str]:
+    """The address this device would use to reach ip. Connecting a UDP socket sends nothing."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return None
+    try:
+        s.connect((ip, 9))
+        return s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
 def discover_hosts(ips: List[str], timeout: float, trust_open: bool = True,
-                   found: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+                   found: Optional[Dict[str, str]] = None,
+                   progress: Optional[Callable[[int, int, int], None]] = None) -> Dict[str, str]:
     """
     Hosts are written into found as they turn up, so that after Ctrl-C the caller still
     knows them. The jobs that have not started yet are dropped at that point.
@@ -3396,7 +3417,18 @@ def discover_hosts(ips: List[str], timeout: float, trust_open: bool = True,
     lock = threading.Lock()
     stop = threading.Event()
 
+    done = [0]
+
     def job(ip: str, port: Optional[int]) -> None:
+        try:
+            run(ip, port)
+        finally:
+            with lock:
+                done[0] += 1
+                if progress is not None and not stop.is_set():
+                    progress(done[0], len(jobs), len(up))
+
+    def run(ip: str, port: Optional[int]) -> None:
         with lock:
             if ip in up or stop.is_set():
                 return
@@ -4033,7 +4065,7 @@ def write_json(path: str, out: Dict[str, Any]) -> None:
 def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target: str,
               scan_tcp: bool, scan_udp: bool, tcp_ports: List[int], udp_ports: List[int],
               prechecks: Optional[Dict[str, Any]] = None,
-              state: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+              state: Optional[Dict[str, Any]] = None, range_mode: bool = False) -> Optional[Dict[str, Any]]:
     """
     Scan one address and print its results. Returns the JSON object for the scan when
     --json is given. In a range scan the network checks ran once before, and prechecks
@@ -4059,7 +4091,8 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
     total_tasks = len(ordered_keys)
 
     scan_type_str = "UDP only" if (scan_udp and not scan_tcp) else ("TCP+UDP" if (scan_udp and scan_tcp) else "TCP only")
-    print(f"Target: {display_target} → {ip}")
+    if not range_mode:
+        print(f"Target: {display_target} → {ip}")
     limiter = AdaptiveLimiter(args.threads, adaptive=not args.no_adaptive)
     threads_str = str(args.threads) if args.no_adaptive else f"adaptive (max {args.threads})"
     print(f"Scan type: {scan_type_str}  Ports: {len(ports)}  Threads: {threads_str}  Timeout: {args.timeout}s")
@@ -4183,7 +4216,7 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
                     if rec.get("state") == "not_scanned":
                         # counted in the summary, listed in JSON, not printed one by one
                         continue
-                    if args.open and rec.get("state") != "open":
+                    if (args.open or range_mode) and rec.get("state") != "open":
                         continue
 
 
@@ -4239,7 +4272,7 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
                 if rec.get("state") == "filtered":
                     continue
                 answered += 1
-                if args.open and rec.get("state") != "open":
+                if (args.open or range_mode) and rec.get("state") != "open":
                     continue
                 print(render_record(rec, args, clean_host, all_banner_texts))
             suffix = " (common ports only)" if common_only else ""
@@ -4267,7 +4300,7 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
                 for port in changed:
                     mark_dns_intercept(again[port])
                     results_map[("udp", port)] = again[port]
-                    if args.open and again[port].get("state") != "open":
+                    if (args.open or range_mode) and again[port].get("state") != "open":
                         continue
                     print(render_record(again[port], args, clean_host, all_banner_texts))
             tried = len(again) if interrupted else len(udp_retry_ports)
@@ -4278,8 +4311,6 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
 
     end_time = time.time()
     finish_ts = datetime.now(timezone.utc).isoformat()
-    if state is not None:
-        state["interrupted"] = interrupted
 
     # OS guess
     os_guess = os_guess_from_banners(all_banner_texts) if all_banner_texts else None
@@ -4298,6 +4329,10 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
 
     # summary
     open_tcp = sum(1 for k,r in results_map.items() if r and r.get("proto")=="tcp" and r.get("state")=="open")
+    if state is not None:
+        state["interrupted"] = interrupted
+        state["open"] = open_tcp + sum(1 for r in results_map.values()
+                                       if r and r.get("proto") == "udp" and r.get("state") == "open")
     udp_count = lambda st: sum(1 for r in results_map.values() if r and r.get("proto") == "udp" and r.get("state") == st)
     open_udp, closed_udp, filtered_udp, open_filtered_udp = (
         udp_count("open"), udp_count("closed"), udp_count("filtered"), udp_count("open|filtered"))
@@ -4410,9 +4445,10 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
             out["udp_retry"] = udp_retry_stats
         if scan_tcp and deep_budget is not None:
             out["deep"] = deep_budget.stats()
-        if proxy_res is not None:
+        # A range scan keeps the network checks once at the top of its own file.
+        if proxy_res is not None and not range_mode:
             out["syn_proxy"] = proxy_res
-        if dns_res is not None:
+        if dns_res is not None and not range_mode:
             out["dns_intercept"] = dns_res
         if silence is not None and silence.stats()["checks"] > 0:
             out["silence"] = dict(silence.stats(), not_scanned=not_scanned)
@@ -4451,18 +4487,36 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
         else:
             # On a network that answers every connection itself, an accepted connection proves nothing.
             proxy = prechecks["syn_proxy"]
-            discover_hosts(ips, args.timeout, trust_open=not (proxy and proxy["suspected"]), found=up)
+            progress = Progress()
+            try:
+                discover_hosts(ips, args.timeout, trust_open=not (proxy and proxy["suspected"]), found=up,
+                               progress=lambda d, n, u: progress.show(f"... discovery {d}/{n} done, {u} up"))
+            finally:
+                progress.clear()
             up = {ip: up[ip] for ip in ips if ip in up}
             targets = list(up)
-            print(f"Hosts up: {len(up)}")
-            if not up:
+            if up:
+                print(f"Hosts up: {len(up)}")
+            else:
                 print("No host answered. Use --no-discovery to scan every address anyway.")
+        me = _local_address_for(ips[0])
         for ip in targets:
-            label = f"{ip} ({up[ip]})" if ip in up else ip
-            print(f"\n=== {label} ===")
+            tags = [up[ip]] if ip in up else []
+            if ip == me:
+                tags.append("this device")
+            label = f"{ip} ({', '.join(tags)})" if tags else ip
             state: Dict[str, Any] = {}
-            out = scan_host(args, ip, ip, ip, scan_tcp, scan_udp, tcp_ports, udp_ports,
-                            prechecks=prechecks, state=state)
+            # With --open a host without open ports is left out, so its block is held back until
+            # the scan of that host shows whether it has any.
+            buf = io.StringIO() if args.open else None
+            try:
+                with contextlib.redirect_stdout(buf) if buf is not None else contextlib.nullcontext():
+                    print(f"\n=== {label} ===")
+                    out = scan_host(args, ip, ip, ip, scan_tcp, scan_udp, tcp_ports, udp_ports,
+                                    prechecks=prechecks, state=state, range_mode=True)
+            finally:
+                if buf is not None and (state.get("open") or "open" not in state):
+                    print(buf.getvalue(), end="")
             scanned += 1
             if out is not None:
                 hosts.append(out)
