@@ -580,3 +580,53 @@ def mongo_server(doc_pairs, response_to: Optional[int] = None):
         rid = struct.unpack("<i", req[4:8])[0] if response_to is None else response_to
         return mongo_reply(doc_pairs, rid)
     return recorder(reply)
+
+
+def ntlm_challenge(version=(10, 0, 19045), names=None) -> bytes:
+    """NTLMSSP CHALLENGE (MS-NLMP 2.2.1.2) with a Version field and NetBIOS/DNS names as AV pairs."""
+    names = {1: "DESKTOP-LAB", 2: "WORKGROUP", 3: "desktop-lab", 4: "lab.local"} if names is None else names
+    info = b"".join(struct.pack("<HH", k, len(v.encode("utf-16-le"))) + v.encode("utf-16-le")
+                    for k, v in names.items()) + b"\x00\x00\x00\x00"
+    target = "WORKGROUP".encode("utf-16-le")
+    flags = 0x00000001 | 0x00000004 | 0x00000200 | 0x00800000 | (0x02000000 if version else 0)
+    head_len = 56
+    ver = struct.pack("<BBHBBBB", version[0], version[1], version[2], 0, 0, 0, 15) if version else b"\x00" * 8
+    return (b"NTLMSSP\x00" + struct.pack("<I", 2)
+            + struct.pack("<HHI", len(target), len(target), head_len) + struct.pack("<I", flags)
+            + b"C" * 8 + b"\x00" * 8
+            + struct.pack("<HHI", len(info), len(info), head_len + len(target)) + ver
+            + target + info)
+
+
+def smb2_session_setup_response(blob: bytes, status: int = 0xC0000016) -> bytes:
+    """SESSION_SETUP response carrying a security blob (MS-SMB2 2.2.6)."""
+    header = (b"\xfeSMB" + struct.pack("<HHIHHIIQII", 64, 0, status, 1, 1, 1, 0, 1, 0, 0)
+              + struct.pack("<Q", 0x1234) + b"\x00" * 16)
+    body = struct.pack("<HHHH", 9, 0, 72, len(blob)) + blob
+    return _nbss(header + body)
+
+
+def smb_ntlm_server(setup_reply: Optional[bytes], dialect: int = 0x0311, netbios: bool = False):
+    """SMB server that answers NEGOTIATE and then SESSION_SETUP, recording both requests."""
+    def h(sock, srv):
+        if netbios:
+            if not sock.recv(4096).startswith(b"\x81"):
+                return
+            sock.sendall(b"\x82\x00\x00\x00")
+        req = sock.recv(4096)
+        if req[4:8] != b"\xfeSMB":
+            return
+        h.requests.append(req)
+        sock.sendall(smb2_negotiate_response(dialect, False))
+        sock.settimeout(2)
+        try:
+            req2 = sock.recv(8192)
+        except OSError:
+            return
+        if req2:
+            h.requests.append(req2)
+            if setup_reply:
+                sock.sendall(setup_reply)
+        _drain(sock)
+    h.requests = []
+    return h

@@ -879,6 +879,8 @@ class ProbeResult:
     connections: int = 0
     fp: Optional[Dict[str, str]] = None
     deep_skipped: bool = False
+    # extra fields a handler wants in the port record, such as the Windows details from SMB
+    extra: Optional[Dict[str, str]] = None
 
 
 @dataclass(frozen=True)
@@ -1150,12 +1152,109 @@ def _smb_needs_fallback(res: ProbeResult) -> bool:
     return not res.raw or res.text.startswith("SMB (negotiate refused")
 
 
+# ------------------------
+# NTLM challenge over SMB2 (MS-NLMP, MS-SMB2 2.2.5)
+# ------------------------
+# Before any login, a Windows server answers the first NTLM message with a challenge that
+# names its build, its host name and its domain. Only that first message is sent, and the
+# connection is closed after the challenge, so no credentials ever leave the scanner.
+
+_NTLMSSP_OID = b"\x06\x0a\x2b\x06\x01\x04\x01\x82\x37\x02\x02\x0a"
+_SPNEGO_OID = b"\x06\x06\x2b\x06\x01\x05\x05\x02"
+_NTLM_FLAGS = (0x00000001 | 0x00000004 | 0x00000200 | 0x00008000 | 0x00080000
+               | 0x00800000 | 0x02000000 | 0x20000000 | 0x80000000)
+_NTLM_AV_NAMES = {1: "smb_name", 2: "smb_domain", 3: "smb_dns_name", 4: "smb_dns_domain"}
+
+# Builds that name one release. A build shared by a client and a server release names both.
+_WINDOWS_BUILDS = {
+    6000: "Windows Vista / Server 2008", 6001: "Windows Vista SP1 / Server 2008",
+    6002: "Windows Vista SP2 / Server 2008 SP2", 7600: "Windows 7 / Server 2008 R2",
+    7601: "Windows 7 SP1 / Server 2008 R2 SP1", 9200: "Windows 8 / Server 2012",
+    9600: "Windows 8.1 / Server 2012 R2", 10240: "Windows 10 1507", 10586: "Windows 10 1511",
+    14393: "Windows 10 1607 / Server 2016", 15063: "Windows 10 1703", 16299: "Windows 10 1709",
+    17134: "Windows 10 1803", 17763: "Windows 10 1809 / Server 2019", 18362: "Windows 10 1903",
+    18363: "Windows 10 1909", 19041: "Windows 10 2004", 19042: "Windows 10 20H2",
+    19043: "Windows 10 21H1", 19044: "Windows 10 21H2", 19045: "Windows 10 22H2",
+    20348: "Windows Server 2022", 22000: "Windows 11 21H2", 22621: "Windows 11 22H2",
+    22631: "Windows 11 23H2", 26100: "Windows 11 24H2 / Server 2025",
+}
+
+
+def windows_release(major: int, minor: int, build: int) -> str:
+    return _WINDOWS_BUILDS.get(build, f"Windows {major}.{minor} build {build}")
+
+
+def _ntlm_negotiate() -> bytes:
+    """NTLMSSP NEGOTIATE without domain or workstation, asking for the version and target info."""
+    return b"NTLMSSP\x00" + struct.pack("<II", 1, _NTLM_FLAGS) + b"\x00" * 16 + b"\x00" * 8
+
+
+def _spnego_init(token: bytes) -> bytes:
+    """GSS-API wrapper with an SPNEGO NegTokenInit that offers NTLMSSP only."""
+    mech_types = _ber(0xA0, _ber(0x30, _NTLMSSP_OID))
+    mech_token = _ber(0xA2, _ber(0x04, token))
+    return _ber(0x60, _SPNEGO_OID + _ber(0xA0, _ber(0x30, mech_types + mech_token)))
+
+
+def _smb2_session_setup_request(blob: bytes) -> bytes:
+    header = (b"\xfeSMB" + struct.pack("<HHIHHIIQII", 64, 0, 0, 1, 1, 0, 0, 1, 0xFEFF, 0)
+              + struct.pack("<Q", 0) + b"\x00" * 16)
+    body = struct.pack("<HBBIIHHQ", 25, 0, 0x01, 0, 0, 64 + 24, len(blob), 0) + blob
+    return _nbss_frame(header + body)
+
+
+def parse_ntlm_challenge(blob: bytes) -> Dict[str, str]:
+    """
+    Pick the CHALLENGE message out of a security blob and read its Version field and the
+    names in its target info. A build of 0 comes from servers such as Samba that only copy
+    the layout, so it is not reported as a Windows version.
+    """
+    out: Dict[str, str] = {}
+    start = blob.find(b"NTLMSSP\x00\x02\x00\x00\x00")
+    if start < 0:
+        return out
+    msg = blob[start:]
+    try:
+        flags, = struct.unpack("<I", msg[20:24])
+        if flags & 0x02000000 and len(msg) >= 56:
+            major, minor, build = struct.unpack("<BBH", msg[48:52])
+            if build:
+                out["smb_os"] = windows_release(major, minor, build)
+                out["smb_os_build"] = f"{major}.{minor}.{build}"
+        length, _, offset = struct.unpack("<HHI", msg[40:48])
+        info = msg[offset:offset + length]
+        pos = 0
+        while pos + 4 <= len(info):
+            av_id, av_len = struct.unpack("<HH", info[pos:pos + 4])
+            if av_id == 0:
+                break
+            value = info[pos + 4:pos + 4 + av_len]
+            if av_id in _NTLM_AV_NAMES and len(value) == av_len:
+                out[_NTLM_AV_NAMES[av_id]] = value.decode("utf-16-le", "replace")
+            pos += 4 + av_len
+    except struct.error:
+        pass
+    return out
+
+
+def _smb_ntlm_details(sock: socket.socket, ctx: ProbeCtx) -> Dict[str, str]:
+    reply = _smb_send(sock, ctx, _smb2_session_setup_request(_spnego_init(_ntlm_negotiate())))
+    return parse_ntlm_challenge(reply[4:]) if reply[4:8] == b"\xfeSMB" else {}
+
+
 def _smb_probe(sock: socket.socket, ctx: ProbeCtx, netbios: bool) -> ProbeResult:
     if netbios:
         refused = _netbios_session(sock, ctx)
         if refused is not None:
             return refused
     res = _parse_smb_reply(_smb_send(sock, ctx, _smb2_negotiate_request()))
+    if res.fp and res.fp.get("fp_version") not in ("", "1"):
+        info = _smb_ntlm_details(sock, ctx)
+        if info:
+            res.extra = info
+            parts = [f"os={info['smb_os']} (build {info['smb_os_build']})"] if "smb_os" in info else []
+            parts += [f"{k}={info['smb_' + k]}" for k in ("name", "domain") if info.get("smb_" + k)]
+            res.text += " " + " ".join(parts)
     if not _smb_needs_fallback(res) or ctx.dial is None:
         return res
     # one more connection: ask in SMB1, the only dialect such servers answer
@@ -2120,7 +2219,7 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
             if r.tls:
                 res.tls = r.tls
             if r.fp and res.service == r.service:
-                res.fp = r.fp
+                res.fp, res.extra = r.fp, r.extra
         tls_hint = _hints_tls(res.raw)
         if res.service and not tls_hint:
             return res
@@ -2159,7 +2258,7 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                     continue
                 if r.service:
                     res.service, res.probe, res.text, res.raw = r.service, r.probe, r.text, r.raw
-                    res.tls, res.fp = r.tls or res.tls, r.fp
+                    res.tls, res.fp, res.extra = r.tls or res.tls, r.fp, r.extra
                     return res
         return res
     finally:
@@ -3726,6 +3825,8 @@ def tcp_scan_one(ip: str, port: int, timeout: float, retries: int, need_banner: 
                         r["_probe_fp"] = res.fp
                         # decoded binary reply: keep the readable summary (signing, encryption, domain ...)
                         r["probe_summary"] = res.text
+                    if res.extra:
+                        r.update(res.extra)
                     if res.raw:
                         r["_raw_banner"] = res.raw
                         r["responsive"] = True   # we got real bytes, so there is an application layer
