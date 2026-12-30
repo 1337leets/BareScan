@@ -2161,8 +2161,10 @@ def _handle_epmd(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
 # the security types it accepts. "None" means anyone who reaches the port sees the desktop.
 # No type is picked, so nothing is authenticated.
 
-_VNC_TYPES = {1: "None", 2: "VNC", 5: "RA2", 6: "RA2ne", 16: "Tight", 17: "Ultra", 18: "TLS",
-              19: "VeNCrypt", 30: "Apple"}
+_VNC_TYPES = {1: "None", 2: "VncAuth", 5: "RA2", 6: "RA2ne", 16: "Tight", 17: "Ultra", 18: "TLS",
+              19: "VeNCrypt", **{n: "Apple" for n in range(30, 36)}}
+# These types carry their own list of sub-types, which can also be without a password.
+_VNC_WRAPPER_TYPES = {"Tight", "VeNCrypt"}
 
 
 def _vnc_version(banner: bytes) -> Optional[Tuple[int, int]]:
@@ -2173,7 +2175,7 @@ def _vnc_version(banner: bytes) -> Optional[Tuple[int, int]]:
 def _vnc_security_text(data: bytes, version: Tuple[int, int]) -> str:
     def reason(buf: bytes) -> str:
         n = int.from_bytes(buf[:4], "big") if len(buf) >= 4 else 0
-        return "refused: " + _readable(buf[4:4 + n]) if n else "refused"
+        return "refused: " + _readable(buf[4:4 + min(n, 200)]) if n else "refused"
     try:
         if version < (3, 7):
             if len(data) < 4:
@@ -2193,18 +2195,38 @@ def _vnc_security_text(data: bytes, version: Tuple[int, int]) -> str:
     except (IndexError, ValueError):
         return ""
     text = "security=" + ",".join(names)
-    return text + " (no password)" if "None" in names else text
+    if "None" in names:
+        return text + " (no password)"
+    if all(n in _VNC_WRAPPER_TYPES for n in names):
+        return text + " (sub-types not checked)"
+    return text
+
+
+def _vnc_security_len(buf: bytes, minor: int) -> Optional[int]:
+    """How long the security reply is, so that a reply in several segments is read whole."""
+    if minor < 7:
+        if len(buf) < 4:
+            return None
+        if int.from_bytes(buf[:4], "big") != 0:
+            return 4
+        return 8 + min(int.from_bytes(buf[4:8], "big"), 4096) if len(buf) >= 8 else None
+    if not buf:
+        return None
+    if buf[0] != 0:
+        return 1 + buf[0]
+    return 5 + min(int.from_bytes(buf[1:5], "big"), 4096) if len(buf) >= 5 else None
 
 
 def _vnc_details(sock: socket.socket, banner: bytes, ctx: ProbeCtx) -> Optional[ProbeResult]:
     version = _vnc_version(banner)
-    if version is None:
+    # A repeater announces 000.000 and expects something else than a client version.
+    if version is None or version[0] == 0:
         return None
     # The client answers with the highest version it knows that the server also speaks.
     minor = 8 if version >= (3, 8) else 7 if version >= (3, 7) else 3
     try:
         sock.sendall(b"RFB 003.%03d\n" % minor)
-        data = _recv_select_wait(sock, max(0.5, ctx.timeout))
+        data = _recv_frame(sock, max(0.5, ctx.timeout), lambda buf: _vnc_security_len(buf, minor))
     except (OSError, ValueError):
         return None
     shown = f"{version[0]}.{version[1]}"
