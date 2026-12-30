@@ -54,7 +54,8 @@ class Run:
                        mock.patch.object(barescan, "proxy_check", proxy),
                        mock.patch.object(barescan, "discover_hosts", discover),
                        mock.patch.object(barescan, "tcp_scan_one", tcp),
-                       mock.patch.object(barescan, "_local_address_for", lambda ip: self.local)]
+                       mock.patch.object(barescan, "_local_address_for",
+                                         self.local if callable(self.local) else (lambda ip: self.local))]
             if self.scan_host is not None:
                 patches.append(mock.patch.object(barescan, "scan_host", self.scan_host))
             with contextlib.ExitStack() as st:

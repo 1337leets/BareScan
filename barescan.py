@@ -3227,7 +3227,7 @@ class Progress:
     """
     One status line at the bottom of a terminal, rewritten in place with a
     carriage return. Silent unless the stream is a terminal, so redirected
-    output never sees it. Used from the main thread only.
+    output never sees it. Discovery also calls it from its worker threads, one at a time under its lock.
     """
 
     def __init__(self, stream: Any = None, enabled: Optional[bool] = None) -> None:
@@ -3362,8 +3362,11 @@ def icmp_echo(ip: str, timeout: float) -> Optional[bool]:
         return None
     try:
         s.settimeout(timeout)
-        s.sendto(b"\x08\x00\x00\x00\x00\x00\x00\x01barescan", (ip, 0))
-        data, _ = s.recvfrom(1024)
+        # Connected, the socket only receives replies from ip. On macOS an ICMP socket
+        # otherwise sees the replies of every other ping running at the same time.
+        s.connect((ip, 0))
+        s.send(b"\x08\x00\x00\x00\x00\x00\x00\x01barescan")
+        data = s.recv(1024)
         # macOS hands back the IP header too, Linux only the ICMP message.
         if len(data) >= 20 and data[0] >> 4 == 4:
             data = data[(data[0] & 0x0F) * 4:]
@@ -4499,10 +4502,10 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
                 print(f"Hosts up: {len(up)}")
             else:
                 print("No host answered. Use --no-discovery to scan every address anyway.")
-        me = _local_address_for(ips[0])
         for ip in targets:
             tags = [up[ip]] if ip in up else []
-            if ip == me:
+            # A connect to one of this device's own addresses picks that address as the source.
+            if _local_address_for(ip) == ip:
                 tags.append("this device")
             label = f"{ip} ({', '.join(tags)})" if tags else ip
             state: Dict[str, Any] = {}
@@ -4515,7 +4518,7 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
                     out = scan_host(args, ip, ip, ip, scan_tcp, scan_udp, tcp_ports, udp_ports,
                                     prechecks=prechecks, state=state, range_mode=True)
             finally:
-                if buf is not None and (state.get("open") or "open" not in state):
+                if buf is not None and (state.get("open") or "open" not in state or state.get("interrupted")):
                     print(buf.getvalue(), end="")
             scanned += 1
             if out is not None:

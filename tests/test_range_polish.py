@@ -28,8 +28,18 @@ class DiscoveryProgress(unittest.TestCase):
 class RangeOutput(unittest.TestCase):
 
     def test_this_device_is_marked(self):
-        out, _ = Run(up=UP3, local="10.9.0.2")("10.9.0.0/29")
+        out, _ = Run(up=UP3, local=lambda ip: ip if ip == "10.9.0.2" else "10.0.0.99")("10.9.0.0/29")
         self.assertIn("=== 10.9.0.2 (icmp, this device) ===", out)
+        self.assertIn("=== 10.9.0.1 (icmp) ===", out)
+
+    def test_ctrl_c_with_open_still_shows_the_interrupt(self):
+        def scan_host(args, ip, *a, state=None, **k):
+            print("[!] Interrupted by user.")
+            state.update(interrupted=True, open=0)
+            return {"ip": ip, "results": []}
+
+        out, _ = Run(up=UP3, scan_host=scan_host)("10.9.0.0/29", "--open")
+        self.assertIn("Interrupted by user", out)
         self.assertIn("=== 10.9.0.1 (icmp) ===", out)
 
     def test_no_target_line_per_host(self):
@@ -82,6 +92,7 @@ class IcmpEdgeCases(unittest.TestCase):
     def test_reply_with_ip_header_counts(self):
         ip_header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 28, 0, 0, 64, 1, 0, b"\x0a\x00\x00\x01", b"\x0a\x00\x00\x02")
         reply = ip_header + b"\x00\x00\x00\x00\x00\x01\x00\x01"
+        calls = []
 
         class Sock:
             def __init__(self, *a, **k):
@@ -90,17 +101,22 @@ class IcmpEdgeCases(unittest.TestCase):
             def settimeout(self, t):
                 pass
 
-            def sendto(self, data, addr):
+            def connect(self, addr):
+                calls.append(addr)
+
+            def send(self, data):
                 return len(data)
 
-            def recvfrom(self, n):
-                return reply, ("10.0.0.1", 0)
+            def recv(self, n):
+                return reply
 
             def close(self):
                 pass
 
         with mock.patch.object(barescan.socket, "socket", Sock):
             self.assertTrue(barescan.icmp_echo("10.0.0.1", 0.1))
+        # A connected socket only sees replies from the address it pinged.
+        self.assertEqual(calls, [("10.0.0.1", 0)])
 
 
 if __name__ == "__main__":
