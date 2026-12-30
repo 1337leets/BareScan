@@ -33,9 +33,11 @@ class Run:
             self.proxy_calls.append(ip)
             return {"ports": list(ports), "results": [], "suspected": self.proxy_suspected}
 
-        def discover(ips, timeout, trust_open=True, found=None, progress=None):
+        def discover(ips, timeout, trust_open=True, found=None, progress=None, ttls=None):
             self.discovery_calls.append((len(ips), trust_open))
             if self.discover is not None:
+                if ttls is not None and self.discover.__code__.co_argcount >= 5:
+                    return self.discover(ips, timeout, trust_open, found, ttls)
                 return self.discover(ips, timeout, trust_open, found)
             hit = {ip: r for ip, r in self.up.items() if ip in ips}
             if found is not None:

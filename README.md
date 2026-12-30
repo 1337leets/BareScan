@@ -16,6 +16,7 @@ Minimal, low-noise network service fingerprinting tool using conservative banner
 - Optional `--deep` mode that tries every probe on ports that stay unidentified
 - SMB dialect and whether signing is required (445, and 139 through a NetBIOS session)
 - Windows version, build, host name and domain from the NTLM challenge an SMB server sends before any login, which is also used for the OS guess
+- A rough operating system hint from the TTL of a ping reply, used only when nothing better is known
 - Microsoft SQL Server version, release year and encryption setting from the TDS pre-login reply
 - LDAP and LDAPS root DSE read without a bind, which shows Active Directory, the domain and the host name
 - Oracle TNS listener version when the listener reports it
@@ -207,6 +208,8 @@ Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for S
 - MongoDB: one `buildInfo` command sent as an OP_MSG message. A server that refuses it is still reported as MongoDB, without a version.
 - Elasticsearch and OpenSearch: the normal `GET /` request. A server that asks for a password answers with an error instead of its version and is shown as plain HTTP.
 - Docker: one `GET /version` request on 2375. Port 2376 uses TLS with client certificates, so BareScan does not try to identify Docker there.
+
+- Ping TTL: a single-target scan sends one ping at the start, at the same time as the network checks, and a range scan reads the TTL from its discovery ping, so no extra packet is sent. On Linux and Android the TTL comes from the unprivileged ping socket, and on macOS from the IP header in the reply. The usual starting values are 64 for Linux, Android, macOS and iOS, 128 for Windows and 255 for network devices such as routers, and each router on the way lowers the value by one, so the hint takes the nearest starting value at or above the TTL and also reports the number of hops. An administrator can change the starting value, and some VPNs and routers rewrite it, so this is only a hint. It is used for the OS guess only when neither SMB nor a banner gives one, and the JSON output has a `ping` key with the TTL, the assumed starting value, the hops and the hint. In a range scan the TTL is also shown in the block header.
 
 These probes are all read only and follow the protocol specifications. They have been tested against simulated servers built from those specifications, not against every real implementation, so an unusual server may answer in a way that is not recognised yet.
 

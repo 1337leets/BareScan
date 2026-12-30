@@ -18,7 +18,7 @@ class DiscoveryProgress(unittest.TestCase):
 
     def test_progress_callback_reaches_the_end(self):
         seen = []
-        with mock.patch.multiple(barescan, icmp_echo=lambda ip, t: ip == "10.0.0.1",
+        with mock.patch.multiple(barescan, icmp_ping=lambda ip, t: (ip == "10.0.0.1", 64),
                                  _discovery_connect=lambda ip, port, t: "none"):
             barescan.discover_hosts(["10.0.0.1", "10.0.0.2"], 0.1, progress=lambda *a: seen.append(a))
         self.assertEqual(seen[-1], (10, 10, 1))
@@ -99,6 +99,9 @@ class IcmpEdgeCases(unittest.TestCase):
                 pass
 
             def settimeout(self, t):
+                pass
+
+            def setsockopt(self, *a):
                 pass
 
             def connect(self, addr):

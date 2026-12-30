@@ -9,7 +9,11 @@ import barescan
 
 
 def patched(icmp, connect):
-    return mock.patch.multiple(barescan, icmp_echo=icmp, _discovery_connect=connect)
+    """Discovery pings through icmp_ping, so a yes or no answer from icmp is wrapped with a TTL."""
+    def ping(ip, timeout):
+        r = icmp(ip, timeout)
+        return r, (64 if r else None)
+    return mock.patch.multiple(barescan, icmp_ping=ping, _discovery_connect=connect)
 
 
 class Discovery(unittest.TestCase):

@@ -3457,30 +3457,70 @@ DISCOVERY_PORTS = (22, 80, 443, 445)
 DISCOVERY_WORKERS = 64
 
 
-def icmp_echo(ip: str, timeout: float) -> Optional[bool]:
+# Python does not export this Linux option, which hands the TTL of each reply over as ancillary data.
+_IP_RECVTTL = getattr(socket, "IP_RECVTTL", 12)
+
+
+def icmp_ping(ip: str, timeout: float) -> Tuple[Optional[bool], Optional[int]]:
     """
-    Send one echo request through an unprivileged ICMP socket. Linux and Android allow these
-    without root when the system permits it. None means such sockets are not available here.
+    Send one echo request through an unprivileged ICMP socket and return whether a reply
+    came and its TTL. Linux and Android allow these sockets without root when the system
+    permits it, and the first value is None when such sockets are not available here.
     """
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
     except (OSError, AttributeError):
-        return None
+        return None, None
+    ttl: Optional[int] = None
     try:
         s.settimeout(timeout)
+        if _udp_recverr_supported():
+            try:
+                s.setsockopt(socket.IPPROTO_IP, _IP_RECVTTL, 1)
+            except OSError:
+                pass
         # Connected, the socket only receives replies from ip. On macOS an ICMP socket
         # otherwise sees the replies of every other ping running at the same time.
         s.connect((ip, 0))
         s.send(b"\x08\x00\x00\x00\x00\x00\x00\x01barescan")
-        data = s.recv(1024)
+        recvmsg = getattr(s, "recvmsg", None)
+        if recvmsg is not None:
+            data, anc, _, _ = recvmsg(1024, socket.CMSG_SPACE(4))
+            for level, kind, value in anc:
+                if level == socket.IPPROTO_IP and kind == 2 and len(value) >= 4:   # IP_TTL
+                    ttl = struct.unpack("i", value[:4])[0]
+        else:
+            data = s.recv(1024)
         # macOS hands back the IP header too, Linux only the ICMP message.
         if len(data) >= 20 and data[0] >> 4 == 4:
+            ttl = data[8]
             data = data[(data[0] & 0x0F) * 4:]
-        return bool(data) and data[0] == 0
+        if not data or data[0] != 0:
+            return False, None
+        return True, ttl
     except OSError:
-        return False
+        return False, None
     finally:
         s.close()
+
+
+def icmp_echo(ip: str, timeout: float) -> Optional[bool]:
+    return icmp_ping(ip, timeout)[0]
+
+
+_TTL_HINTS = ((64, "Linux, Android, macOS or iOS"), (128, "Windows"),
+              (255, "Network device such as a router, or Solaris"))
+
+
+def ttl_hint(ttl: Optional[int]) -> Optional[Dict[str, Any]]:
+    """
+    Guess the starting TTL of a reply as the smallest common default at or above it. The
+    difference is the number of routers on the way, so this is only a rough hint.
+    """
+    if ttl is None or not 0 < ttl <= 255:
+        return None
+    initial, hint = next((i, h) for i, h in _TTL_HINTS if ttl <= i)
+    return {"ttl": ttl, "initial_ttl": initial, "hops": initial - ttl, "os_hint": hint}
 
 
 def _discovery_connect(ip: str, port: int, timeout: float) -> str:
@@ -3517,7 +3557,8 @@ def _local_address_for(ip: str) -> Optional[str]:
 
 def discover_hosts(ips: List[str], timeout: float, trust_open: bool = True,
                    found: Optional[Dict[str, str]] = None,
-                   progress: Optional[Callable[[int, int, int], None]] = None) -> Dict[str, str]:
+                   progress: Optional[Callable[[int, int, int], None]] = None,
+                   ttls: Optional[Dict[str, int]] = None) -> Dict[str, str]:
     """
     Hosts are written into found as they turn up, so that after Ctrl-C the caller still
     knows them. The jobs that have not started yet are dropped at that point.
@@ -3542,7 +3583,11 @@ def discover_hosts(ips: List[str], timeout: float, trust_open: bool = True,
             if ip in up or stop.is_set():
                 return
         if port is None:
-            reason = "icmp" if icmp_echo(ip, timeout) else ""
+            answered, ttl = icmp_ping(ip, timeout)
+            reason = "icmp" if answered else ""
+            if answered and ttl is not None and ttls is not None:
+                with lock:
+                    ttls[ip] = ttl
         else:
             outcome = _discovery_connect(ip, port, timeout)
             reason = {"reset": "tcp-reset", "open": "tcp-open" if trust_open else ""}.get(outcome, "")
@@ -4187,7 +4232,8 @@ def write_json(path: str, out: Dict[str, Any]) -> None:
 def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target: str,
               scan_tcp: bool, scan_udp: bool, tcp_ports: List[int], udp_ports: List[int],
               prechecks: Optional[Dict[str, Any]] = None,
-              state: Optional[Dict[str, Any]] = None, range_mode: bool = False) -> Optional[Dict[str, Any]]:
+              state: Optional[Dict[str, Any]] = None, range_mode: bool = False,
+              ping: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """
     Scan one address and print its results. Returns the JSON object for the scan when
     --json is given. In a range scan the network checks ran once before, and prechecks
@@ -4269,6 +4315,12 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
         rec["note"] = f"{rec['note']}, {note}" if rec.get("note") else note
 
     try:
+        # One ping gives the TTL for a rough OS hint. A range scan already has it from discovery.
+        ping_box: Dict[str, Any] = {}
+        ping_thread = None
+        if not range_mode:
+            ping_thread = threading.Thread(target=lambda: ping_box.update(res=icmp_ping(ip, args.timeout)), daemon=True)
+            ping_thread.start()
         # The DNS check runs in its own thread, so that it overlaps with the proxy check when TCP is scanned too.
         dns_box: Dict[str, Any] = {}
         dns_thread = None
@@ -4283,6 +4335,10 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
             proxy_res = proxy_check(ip, pick_proxy_ports(tcp_ports), args.timeout)
             if proxy_res["suspected"]:
                 print(PROXY_WARNING)
+        if ping_thread is not None:
+            ping_thread.join()
+            answered, ttl = ping_box.get("res", (None, None))
+            ping = ttl_hint(ttl) if answered else None
         if dns_thread is not None:
             dns_thread.join()
             dns_res = dns_box.get("res")
@@ -4437,6 +4493,9 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
     # OS guess
     os_guess = os_guess_from_banners(all_banner_texts) if all_banner_texts else None
     # The build a Windows server reports over SMB is more exact than anything a banner shows.
+    if os_guess is None and ping is not None:
+        os_guess = {"os_family": ping["os_hint"], "os_distro": "", "os_version": "",
+                    "os_version_note": f"from ping TTL {ping['ttl']}, {ping['hops']} hops"}
     smb_rec = next((r for r in results_map.values() if r and r.get("smb_os_build")), None)
     if smb_rec:
         os_guess = {"os_family": "Windows", "os_distro": "Windows",
@@ -4453,7 +4512,7 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
             ver_str = f" {note}" if note else (f" {ver}" if ver else "")
             print(f"\nOS guess: {family} ({distro}{ver_str})")
         else:
-            print(f"\nOS guess: {family}")
+            print(f"\nOS guess: {family}" + (f" ({note})" if note else ""))
 
     # summary
     open_tcp = sum(1 for k,r in results_map.items() if r and r.get("proto")=="tcp" and r.get("state")=="open")
@@ -4578,6 +4637,8 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
             out["syn_proxy"] = proxy_res
         if dns_res is not None and not range_mode:
             out["dns_intercept"] = dns_res
+        if ping is not None:
+            out["ping"] = ping
         if silence is not None and silence.stats()["checks"] > 0:
             out["silence"] = dict(silence.stats(), not_scanned=not_scanned)
         return out
@@ -4598,6 +4659,7 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
     prechecks: Dict[str, Any] = {"syn_proxy": None, "dns_intercept": None}
     hosts: List[Dict[str, Any]] = []
     up: Dict[str, str] = {}
+    ttls: Dict[str, int] = {}
     scanned = 0
     try:
         if not args.no_proxy_check:
@@ -4618,7 +4680,8 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
             progress = Progress()
             try:
                 discover_hosts(ips, args.timeout, trust_open=not (proxy and proxy["suspected"]), found=up,
-                               progress=lambda d, n, u: progress.show(f"... discovery {d}/{n} done, {u} up"))
+                               progress=lambda d, n, u: progress.show(f"... discovery {d}/{n} done, {u} up"),
+                               ttls=ttls)
             finally:
                 progress.clear()
             up = {ip: up[ip] for ip in ips if ip in up}
@@ -4629,6 +4692,8 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
                 print("No host answered. Use --no-discovery to scan every address anyway.")
         for ip in targets:
             tags = [up[ip]] if ip in up else []
+            if ip in ttls:
+                tags.append(f"ttl {ttls[ip]}")
             # A connect to one of this device's own addresses picks that address as the source.
             if _local_address_for(ip) == ip:
                 tags.append("this device")
@@ -4641,7 +4706,8 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
                 with contextlib.redirect_stdout(buf) if buf is not None else contextlib.nullcontext():
                     print(f"\n=== {label} ===")
                     out = scan_host(args, ip, ip, ip, scan_tcp, scan_udp, tcp_ports, udp_ports,
-                                    prechecks=prechecks, state=state, range_mode=True)
+                                    prechecks=prechecks, state=state, range_mode=True,
+                                    ping=ttl_hint(ttls.get(ip)))
             finally:
                 if buf is not None and (state.get("open") or "open" not in state or state.get("interrupted")):
                     print(buf.getvalue(), end="")
