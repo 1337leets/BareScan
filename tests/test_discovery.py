@@ -49,6 +49,13 @@ class Discovery(unittest.TestCase):
         with patched(lambda ip, t: False, lambda ip, port, t: "reset" if port == 22 else "open"):
             self.assertEqual(barescan.discover_hosts(["10.0.0.4"], 0.2, trust_open=False), {"10.0.0.4": "tcp-reset"})
 
+    def test_no_icmp_skips_the_ping(self):
+        pings = []
+        with patched(lambda ip, t: pings.append(ip) or True, lambda ip, port, t: "reset"):
+            up = barescan.discover_hosts(["10.0.0.1"], 0.2, use_icmp=False)
+        self.assertEqual(pings, [])
+        self.assertEqual(up, {"10.0.0.1": "tcp-reset"})
+
     def test_pool_size(self):
         lock = threading.Lock()
         state = {"now": 0, "peak": 0}

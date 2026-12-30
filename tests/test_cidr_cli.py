@@ -33,12 +33,11 @@ class Run:
             self.proxy_calls.append(ip)
             return {"ports": list(ports), "results": [], "suspected": self.proxy_suspected}
 
-        def discover(ips, timeout, trust_open=True, found=None, progress=None, ttls=None):
+        def discover(ips, timeout, trust_open=True, found=None, progress=None, ttls=None, use_icmp=True):
             self.discovery_calls.append((len(ips), trust_open))
+            self.discovery_kwargs = {"use_icmp": use_icmp}
             if self.discover is not None:
-                if ttls is not None and self.discover.__code__.co_argcount >= 5:
-                    return self.discover(ips, timeout, trust_open, found, ttls)
-                return self.discover(ips, timeout, trust_open, found)
+                return self.discover(ips, timeout, trust_open, found, ttls=ttls)
             hit = {ip: r for ip, r in self.up.items() if ip in ips}
             if found is not None:
                 found.update(hit)
@@ -119,7 +118,7 @@ class CidrCli(unittest.TestCase):
         self.assertLess(out.rindex("probably answers every TCP connection itself"), out.index("Hosts: 6 addresses"))
 
     def test_ctrl_c_during_discovery_reports_found_hosts(self):
-        def discover(ips, timeout, trust_open, found):
+        def discover(ips, timeout, trust_open, found, ttls=None):
             found["10.9.0.3"] = "icmp"
             raise KeyboardInterrupt
 

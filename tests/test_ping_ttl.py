@@ -8,6 +8,7 @@ import socket
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -73,21 +74,29 @@ class TtlHint(unittest.TestCase):
         self.assertEqual(ttl, 64)
 
 
-def run_single(ping, records):
+def run_single(ping, records, extra=(), ping_delay=0.0, events=None):
     by_port = {r["port"]: r for r in records}
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "o.json")
         argv = ["barescan.py", "127.0.0.1", "-p", ",".join(str(p) for p in by_port), "-t", "0.3",
-                "--no-retry-filtered", "--no-proxy-check", "--json", out]
+                "--no-retry-filtered", "--no-proxy-check", "--json", out] + list(extra)
         calls = []
 
         def fake_ping(ip, timeout):
             calls.append(ip)
+            time.sleep(ping_delay)
+            if events is not None:
+                events.append(("ping done", time.monotonic()))
             return ping
+
+        def fake_tcp(ip, port, *a, **k):
+            if events is not None:
+                events.append(("tcp", time.monotonic()))
+            return dict(by_port[port])
 
         buf = io.StringIO()
         with mock.patch.object(sys, "argv", argv), mock.patch.object(barescan, "icmp_ping", fake_ping), \
-                mock.patch.object(barescan, "tcp_scan_one", lambda ip, port, *a, **k: dict(by_port[port])), \
+                mock.patch.object(barescan, "tcp_scan_one", fake_tcp), \
                 contextlib.redirect_stdout(buf):
             barescan.main()
         return buf.getvalue(), json.load(open(out)), calls
@@ -115,6 +124,34 @@ class InTheScan(unittest.TestCase):
         out, data, _ = run_single((False, None), [CLOSED])
         self.assertNotIn("ping", data)
         self.assertNotIn("OS guess", out)
+
+    def test_port_scan_does_not_wait_for_the_ping(self):
+        events = []
+        start = time.monotonic()
+        out, data, _ = run_single((True, 128), [CLOSED], ping_delay=0.8, events=events)
+        first_tcp = next(t for kind, t in events if kind == "tcp")
+        self.assertLess(first_tcp - start, 0.5)
+        self.assertEqual(data["ping"]["ttl"], 128)
+
+    def test_no_ping_flag_sends_no_ping(self):
+        out, data, calls = run_single((True, 128), [CLOSED], extra=["--no-ping"])
+        self.assertEqual(calls, [])
+        self.assertNotIn("ping", data)
+
+    def test_one_hop_is_singular(self):
+        out, _, _ = run_single((True, 127), [CLOSED])
+        self.assertIn("OS guess: Windows (from ping TTL 127, 1 hop)", out)
+
+    def test_banner_guess_beats_ttl(self):
+        web = {"proto": "tcp", "port": 80, "service": "HTTP", "state": "open",
+               "banner": "HTTP/1.1 200 OK\r\nServer: Apache/2.4.57 (Debian)\r\n\r\nUbuntu 22.04"}
+        out, _, _ = run_single((True, 128), [web])
+        self.assertNotIn("from ping TTL", out)
+
+    def test_range_no_ping_uses_tcp_only_discovery(self):
+        r = Run(up={"10.9.0.2": "tcp-reset"})
+        r("10.9.0.0/29", "--no-ping")
+        self.assertEqual(r.discovery_kwargs, {"use_icmp": False})
 
     def test_range_header_shows_ttl_and_no_second_ping(self):
         def discover(ips, timeout, trust_open, found, ttls=None):

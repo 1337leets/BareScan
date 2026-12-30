@@ -90,7 +90,7 @@ Because of this, scanning the same target from two different vantage points and 
 
 ```
 usage: barescan.py target|CIDR [-p PORTS] [--udp] [--udp-only] [--udp-ports PORTS] [-t TIMEOUT] [-T THREADS] [--no-adaptive] [--probe-all]
-                         [--fingerprint] [--banner] [--raw] [--retries N] [--deep] [--no-retry-filtered] [--keep-going] [--no-proxy-check] [--no-discovery]
+                         [--fingerprint] [--banner] [--raw] [--retries N] [--deep] [--no-retry-filtered] [--keep-going] [--no-proxy-check] [--no-discovery] [--no-ping]
                          [--open] [--json FILE] [--dns-domain DOMAIN]
 ```
 
@@ -109,6 +109,7 @@ Key flags:
 - `--probe-all` — keep probing every open port even when a tarpit or SYN proxy is suspected, and lift the `--deep` limit and short wait for silent ports.
 - `--no-retry-filtered` — do not retry filtered TCP ports once more at the end.
 - `--keep-going` — keep scanning when the target stops answering in the middle of a scan.
+- `--no-ping` — send no ICMP at all. There is then no TTL hint, and a range scan finds hosts by TCP only.
 - `--no-discovery` — with a range target, scan every address instead of only the hosts that answered discovery.
 - `--no-proxy-check` — skip the checks for a local network that answers TCP connections or DNS queries itself.
 - `--open` — print only open ports to console.
@@ -146,6 +147,10 @@ A range scan first looks for hosts that are up. Every address gets up to one pin
 The hosts that are up are then scanned one after another in address order with the normal scan, each in its own block that starts with a line such as `=== 192.168.1.10 (icmp) ===`. Scanning one host at a time keeps the load on the network low, at the cost of a longer run on a busy range. To keep a long run readable, a block lists only the open ports, and the summary line of each host still counts the closed and filtered ones, while the JSON output keeps every port. The address of the scanning device itself is marked `this device` in its block header, and with `--open` a host without any open port gets no block at all. While discovery runs, a progress line on the terminal shows how many attempts are done and how many hosts are up so far. The SYN proxy and DNS checks run once at the start instead of once per host, and the SYN proxy warning is repeated once at the end of the run instead of after every host. The run ends with a line such as `Hosts: 254 addresses, 5 up, 5 scanned`. With `--json` the file holds `network`, `addresses`, `discovery` with the hosts that were up and how each was found, the two network checks, and `hosts` with one entry per scanned host in the same layout as a single-target scan, except that the two network checks appear only once at the top. A Ctrl-C stops the run, also during discovery, and the JSON output still lists the hosts found so far and the hosts that were scanned, the last one possibly only in part.
 
 A range scan touches every device on the network, so only scan networks that are yours or that you have permission to test. Being connected to a network, such as a public or shared Wi-Fi, is not the same as permission to scan it.
+
+## Operating system hint from the ping TTL
+
+A single-target scan sends one ping at the start, which runs next to the port scan and only adds time when the port scan is over before the ping has an answer or times out, and a range scan reads the TTL from its discovery ping, so no extra packet is sent there. With `--no-discovery` a range scan sends no ping and has no TTL, and `--no-ping` turns off ICMP entirely, so there is no TTL hint and range discovery uses only the TCP attempts. On Linux and Android the TTL comes from the unprivileged ping socket, and on macOS from the IP header in the reply. The usual starting values are 64 for Linux, Android, macOS and iOS, 128 for Windows and 255 for network devices such as routers, and each router on the way lowers the value by one, so the hint takes the nearest starting value at or above the TTL and also reports the number of hops. An administrator can change the starting value, and some VPNs and routers rewrite it, so this is only a hint. It is used for the OS guess only when neither SMB nor a banner gives one, and the JSON output has a `ping` key with the TTL, the assumed starting value, the hops and the hint. In a range scan the TTL is also shown in the block header.
 
 ## Tarpit and SYN proxy detection
 
@@ -208,8 +213,6 @@ Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for S
 - MongoDB: one `buildInfo` command sent as an OP_MSG message. A server that refuses it is still reported as MongoDB, without a version.
 - Elasticsearch and OpenSearch: the normal `GET /` request. A server that asks for a password answers with an error instead of its version and is shown as plain HTTP.
 - Docker: one `GET /version` request on 2375. Port 2376 uses TLS with client certificates, so BareScan does not try to identify Docker there.
-
-- Ping TTL: a single-target scan sends one ping at the start, at the same time as the network checks, and a range scan reads the TTL from its discovery ping, so no extra packet is sent. On Linux and Android the TTL comes from the unprivileged ping socket, and on macOS from the IP header in the reply. The usual starting values are 64 for Linux, Android, macOS and iOS, 128 for Windows and 255 for network devices such as routers, and each router on the way lowers the value by one, so the hint takes the nearest starting value at or above the TTL and also reports the number of hops. An administrator can change the starting value, and some VPNs and routers rewrite it, so this is only a hint. It is used for the OS guess only when neither SMB nor a banner gives one, and the JSON output has a `ping` key with the TTL, the assumed starting value, the hops and the hint. In a range scan the TTL is also shown in the block header.
 
 These probes are all read only and follow the protocol specifications. They have been tested against simulated servers built from those specifications, not against every real implementation, so an unusual server may answer in a way that is not recognised yet.
 

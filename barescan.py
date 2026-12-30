@@ -3505,6 +3505,7 @@ def icmp_ping(ip: str, timeout: float) -> Tuple[Optional[bool], Optional[int]]:
 
 
 def icmp_echo(ip: str, timeout: float) -> Optional[bool]:
+    """Only whether the ping was answered, for callers that do not need the TTL."""
     return icmp_ping(ip, timeout)[0]
 
 
@@ -3558,7 +3559,7 @@ def _local_address_for(ip: str) -> Optional[str]:
 def discover_hosts(ips: List[str], timeout: float, trust_open: bool = True,
                    found: Optional[Dict[str, str]] = None,
                    progress: Optional[Callable[[int, int, int], None]] = None,
-                   ttls: Optional[Dict[str, int]] = None) -> Dict[str, str]:
+                   ttls: Optional[Dict[str, int]] = None, use_icmp: bool = True) -> Dict[str, str]:
     """
     Hosts are written into found as they turn up, so that after Ctrl-C the caller still
     knows them. The jobs that have not started yet are dropped at that point.
@@ -3595,7 +3596,7 @@ def discover_hosts(ips: List[str], timeout: float, trust_open: bool = True,
             with lock:
                 up.setdefault(ip, reason)
 
-    jobs = [(ip, None) for ip in ips] + [(ip, port) for port in DISCOVERY_PORTS for ip in ips]
+    jobs = ([(ip, None) for ip in ips] if use_icmp else []) + [(ip, port) for port in DISCOVERY_PORTS for ip in ips]
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=DISCOVERY_WORKERS)
     futs = [ex.submit(job, ip, port) for ip, port in jobs]
     try:
@@ -4210,6 +4211,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="do not retry filtered TCP ports once more at the end")
     p.add_argument("--no-proxy-check", action="store_true",
                    help="skip the checks for a local network that answers TCP connections or DNS queries itself")
+    p.add_argument("--no-ping", action="store_true",
+                   help="send no ICMP at all, so no TTL hint and, in a range scan, discovery by TCP only")
     p.add_argument("--no-discovery", action="store_true",
                    help="with a range target, scan every address instead of only the hosts that answered")
     p.add_argument("--keep-going", action="store_true",
@@ -4306,6 +4309,8 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
 
     proxy_res: Optional[Dict[str, Any]] = None
     dns_res: Optional[Dict[str, Any]] = None
+    ping_box: Dict[str, Any] = {}
+    ping_thread: Optional[threading.Thread] = None
 
     def mark_dns_intercept(rec: Optional[Dict[str, Any]]) -> None:
         if not (dns_res and dns_res["answered"] and rec and rec.get("proto") == "udp"
@@ -4316,9 +4321,7 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
 
     try:
         # One ping gives the TTL for a rough OS hint. A range scan already has it from discovery.
-        ping_box: Dict[str, Any] = {}
-        ping_thread = None
-        if not range_mode:
+        if not range_mode and not args.no_ping:
             ping_thread = threading.Thread(target=lambda: ping_box.update(res=icmp_ping(ip, args.timeout)), daemon=True)
             ping_thread.start()
         # The DNS check runs in its own thread, so that it overlaps with the proxy check when TCP is scanned too.
@@ -4335,10 +4338,6 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
             proxy_res = proxy_check(ip, pick_proxy_ports(tcp_ports), args.timeout)
             if proxy_res["suspected"]:
                 print(PROXY_WARNING)
-        if ping_thread is not None:
-            ping_thread.join()
-            answered, ttl = ping_box.get("res", (None, None))
-            ping = ttl_hint(ttl) if answered else None
         if dns_thread is not None:
             dns_thread.join()
             dns_res = dns_box.get("res")
@@ -4490,12 +4489,20 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
     end_time = time.time()
     finish_ts = datetime.now(timezone.utc).isoformat()
 
+    # The ping ran next to the port scan, so its answer is only collected now.
+    if ping_thread is not None:
+        ping_thread.join()
+        answered, ttl = ping_box.get("res", (None, None))
+        ping = ttl_hint(ttl) if answered else None
+
     # OS guess
     os_guess = os_guess_from_banners(all_banner_texts) if all_banner_texts else None
-    # The build a Windows server reports over SMB is more exact than anything a banner shows.
+    # The ping TTL is the roughest hint, so it only counts when no banner gave a guess.
     if os_guess is None and ping is not None:
+        hops = f"{ping['hops']} hop" + ("" if ping["hops"] == 1 else "s")
         os_guess = {"os_family": ping["os_hint"], "os_distro": "", "os_version": "",
-                    "os_version_note": f"from ping TTL {ping['ttl']}, {ping['hops']} hops"}
+                    "os_version_note": f"from ping TTL {ping['ttl']}, {hops}"}
+    # The build a Windows server reports over SMB is more exact than anything a banner shows.
     smb_rec = next((r for r in results_map.values() if r and r.get("smb_os_build")), None)
     if smb_rec:
         os_guess = {"os_family": "Windows", "os_distro": "Windows",
@@ -4681,7 +4688,7 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
             try:
                 discover_hosts(ips, args.timeout, trust_open=not (proxy and proxy["suspected"]), found=up,
                                progress=lambda d, n, u: progress.show(f"... discovery {d}/{n} done, {u} up"),
-                               ttls=ttls)
+                               ttls=ttls, use_icmp=not args.no_ping)
             finally:
                 progress.clear()
             up = {ip: up[ip] for ip in ips if ip in up}
