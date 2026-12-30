@@ -73,7 +73,7 @@ class StandardPorts(unittest.TestCase):
         self.check(5900, banner(b"RFB 003.008\n"), "RFB 003.008")
 
     def test_postgres_standard_port(self):
-        self.check(5432, postgres_ssl(b"N"), "Postgres SSLResponse: N")
+        self.check(5432, postgres_ssl(b"N"), "Postgres ssl=no")
 
     def test_sip_standard_port(self):
         self.check(5060, reply_after(b"OPTIONS", b"SIP/2.0 200 OK\r\nServer: Asterisk PBX 20.5.0\r\n\r\n"), "Asterisk")
@@ -101,7 +101,7 @@ class NonstandardPorts(unittest.TestCase):
     def test_postgres_nonstandard_port(self):
         r = self.probe(postgres_ssl(b"S"))
         self.assertEqual(r.service, "Postgres")
-        self.assertIn("Postgres SSLResponse: S", r.text)
+        self.assertIn("Postgres ssl=yes", r.text)
 
 
 if __name__ == "__main__":

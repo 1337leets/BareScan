@@ -998,7 +998,9 @@ def _handle_postgres(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
         return ProbeResult()
     raw = _recv_select_wait(sock, max(0.5, ctx.timeout), bufsize=8)
     if _match_postgres(raw):
-        return ProbeResult(service="Postgres", text=f"Postgres SSLResponse: {raw.decode()}", raw=raw)
+        ssl_text = "yes" if raw == b"S" else "no"
+        return ProbeResult(service="Postgres", text=f"Postgres ssl={ssl_text}", raw=raw,
+                           fp={"fp_service": "Postgres", "fp_product": "PostgreSQL", "fp_version": ""})
     return ProbeResult(text=_preview(raw), raw=raw)
 
 
