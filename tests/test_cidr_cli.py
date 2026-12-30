@@ -17,7 +17,9 @@ def rec(proto, ip, port, state):
 
 
 class Run:
-    def __init__(self, up=None, scan_host=None, proxy_suspected=False, discover=None, tcp_state=None, local=None):
+    def __init__(self, up=None, scan_host=None, proxy_suspected=False, discover=None, tcp_state=None, local=None,
+                 retry=False):
+        self.retry = retry
         self.discover = discover
         self.tcp_state = tcp_state or (lambda ip, port: "closed")
         self.local = local
@@ -49,7 +51,8 @@ class Run:
 
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "o.json")
-            argv = ["barescan.py"] + list(args[:1]) + ["-t", "0.3", "-p", "22", "--no-retry-filtered", "--json", out] + list(args[1:])
+            argv = (["barescan.py"] + list(args[:1]) + ["-t", "0.3", "-p", "22", "--json", out]
+                    + ([] if self.retry else ["--no-retry-filtered"]) + list(args[1:]))
             buf = io.StringIO()
             patches = [mock.patch.object(sys, "argv", argv),
                        mock.patch.object(barescan, "proxy_check", proxy),

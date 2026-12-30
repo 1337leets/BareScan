@@ -2854,6 +2854,12 @@ def console_preview_from_banner(banner_text: str, port: int) -> str:
         first = first[:77] + "..."
     return first
 
+def _readable(raw: bytes) -> str:
+    """Bytes as text for a preview. Invalid UTF-8 and control characters show as dots."""
+    text = raw.decode("utf-8", "replace")
+    return "".join(c if c.isprintable() and c != "\ufffd" else "." for c in text)
+
+
 def _sanitize_console(s: str, max_len: int = 100) -> str:
     """Replace control and formatting characters for safe terminal display. Letters such as ç stay."""
     return "".join(c if c.isprintable() else "." for c in s)[:max_len]
@@ -3509,8 +3515,8 @@ def icmp_echo(ip: str, timeout: float) -> Optional[bool]:
     return icmp_ping(ip, timeout)[0]
 
 
-_TTL_HINTS = ((64, "Linux, Android, macOS or iOS"), (128, "Windows"),
-              (255, "Network device such as a router, or Solaris"))
+_TTL_HINTS = ((64, "Unix-like", "Linux, Android, macOS or iOS"), (128, "Windows", "Windows"),
+              (255, "Network device", "Network device such as a router, or Solaris"))
 
 
 def ttl_hint(ttl: Optional[int]) -> Optional[Dict[str, Any]]:
@@ -3520,8 +3526,8 @@ def ttl_hint(ttl: Optional[int]) -> Optional[Dict[str, Any]]:
     """
     if ttl is None or not 0 < ttl <= 255:
         return None
-    initial, hint = next((i, h) for i, h in _TTL_HINTS if ttl <= i)
-    return {"ttl": ttl, "initial_ttl": initial, "hops": initial - ttl, "os_hint": hint}
+    initial, family, hint = next(row for row in _TTL_HINTS if ttl <= row[0])
+    return {"ttl": ttl, "initial_ttl": initial, "hops": initial - ttl, "os_family": family, "os_hint": hint}
 
 
 def _discovery_connect(ip: str, port: int, timeout: float) -> str:
@@ -3539,6 +3545,18 @@ def _discovery_connect(ip: str, port: int, timeout: float) -> str:
     if err == 0:
         return "open"
     return "reset" if err == errno.ECONNREFUSED else "none"
+
+
+def _throttled(show: Callable[[int, int, int], None], interval: float = 0.1) -> Callable[[int, int, int], None]:
+    """Pass at most one update per interval to show, but always the first and the last one."""
+    last = [-1e9]
+
+    def call(done: int, total: int, up: int) -> None:
+        now = time.monotonic()
+        if done >= total or now - last[0] >= interval:
+            last[0] = now
+            show(done, total, up)
+    return call
 
 
 def _local_address_for(ip: str) -> Optional[str]:
@@ -3603,7 +3621,9 @@ def discover_hosts(ips: List[str], timeout: float, trust_open: bool = True,
         for fut in futs:
             fut.result()
     except KeyboardInterrupt:
-        stop.set()
+        # Under the lock, so that no worker writes the progress line after this point.
+        with lock:
+            stop.set()
         for fut in futs:
             fut.cancel()
         ex.shutdown(wait=False)
@@ -4177,7 +4197,9 @@ def render_record(rec: Dict[str, Any], args: argparse.Namespace, clean_host: str
                 except Exception:
                     pass
         if not console_preview:
-            console_preview = console_preview_from_banner(banner_text, rec.get("port"))
+            raw = rec.get("_raw_banner")
+            shown = _readable(raw) if isinstance(raw, bytes) and raw else banner_text
+            console_preview = console_preview_from_banner(shown, rec.get("port"))
             show_preview_flag = bool(console_preview)
 
     # attach console preview for JSON
@@ -4437,6 +4459,7 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
                 progress.clear()
                 print("\n[!] Interrupted by user.")
             progress.clear()
+            answer_states: Dict[str, int] = {}
             for port in ports:
                 rec = retried.get(port)
                 if rec is None:
@@ -4449,10 +4472,14 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
                 if rec.get("state") == "filtered":
                     continue
                 answered += 1
+                answer_states[rec.get("state", "")] = answer_states.get(rec.get("state", ""), 0) + 1
                 if (args.open or range_mode) and rec.get("state") != "open":
                     continue
                 print(render_record(rec, args, clean_host, all_banner_texts))
             suffix = " (common ports only)" if common_only else ""
+            # A range block lists no closed ports, so it says what the answers were instead.
+            if range_mode and answer_states:
+                suffix = " (" + ", ".join(f"{n} {st}" for st, n in sorted(answer_states.items())) + ")" + suffix
             print(f"Retried {len(retry_ports)} filtered ports, {answered} answered{suffix}")
         retry_stats = {"retried": len(retry_ports), "answered": answered, "common_only": common_only}
 
@@ -4500,7 +4527,7 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
     # The ping TTL is the roughest hint, so it only counts when no banner gave a guess.
     if os_guess is None and ping is not None:
         hops = f"{ping['hops']} hop" + ("" if ping["hops"] == 1 else "s")
-        os_guess = {"os_family": ping["os_hint"], "os_distro": "", "os_version": "",
+        os_guess = {"os_family": ping["os_family"], "os_distro": "", "os_version": ping["os_hint"],
                     "os_version_note": f"from ping TTL {ping['ttl']}, {hops}"}
     # The build a Windows server reports over SMB is more exact than anything a banner shows.
     smb_rec = next((r for r in results_map.values() if r and r.get("smb_os_build")), None)
@@ -4519,7 +4546,7 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
             ver_str = f" {note}" if note else (f" {ver}" if ver else "")
             print(f"\nOS guess: {family} ({distro}{ver_str})")
         else:
-            print(f"\nOS guess: {family}" + (f" ({note})" if note else ""))
+            print(f"\nOS guess: {ver or family}" + (f" ({note})" if note else ""))
 
     # summary
     open_tcp = sum(1 for k,r in results_map.items() if r and r.get("proto")=="tcp" and r.get("state")=="open")
@@ -4687,7 +4714,7 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
             progress = Progress()
             try:
                 discover_hosts(ips, args.timeout, trust_open=not (proxy and proxy["suspected"]), found=up,
-                               progress=lambda d, n, u: progress.show(f"... discovery {d}/{n} done, {u} up"),
+                               progress=_throttled(lambda d, n, u: progress.show(f"... discovery {d}/{n} done, {u} up")),
                                ttls=ttls, use_icmp=not args.no_ping)
             finally:
                 progress.clear()

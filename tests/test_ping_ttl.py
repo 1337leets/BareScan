@@ -51,7 +51,7 @@ class FakePing:
 class TtlHint(unittest.TestCase):
 
     def test_hint_table(self):
-        self.assertEqual(barescan.ttl_hint(128), {"ttl": 128, "initial_ttl": 128, "hops": 0, "os_hint": "Windows"})
+        self.assertEqual(barescan.ttl_hint(128), {"ttl": 128, "initial_ttl": 128, "hops": 0, "os_family": "Windows", "os_hint": "Windows"})
         self.assertEqual(barescan.ttl_hint(61)["initial_ttl"], 64)
         self.assertEqual(barescan.ttl_hint(61)["hops"], 3)
         self.assertEqual(barescan.ttl_hint(61)["os_hint"], "Linux, Android, macOS or iOS")
