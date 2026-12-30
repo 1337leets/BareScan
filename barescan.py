@@ -3341,6 +3341,76 @@ def proxy_check(ip: str, ports: List[int], timeout: float) -> Dict[str, Any]:
 
 
 # ------------------------
+# Finding live hosts in a range
+# ------------------------
+# A host counts as up when it answers a ping, refuses a connection with a reset, or accepts
+# one. On a network that accepts every connection itself, only the first two are evidence.
+DISCOVERY_PORTS = (22, 80, 443, 445)
+DISCOVERY_WORKERS = 64
+
+
+def icmp_echo(ip: str, timeout: float) -> Optional[bool]:
+    """
+    Send one echo request through an unprivileged ICMP socket. Linux and Android allow these
+    without root when the system permits it. None means such sockets are not available here.
+    """
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+    except (OSError, AttributeError):
+        return None
+    try:
+        s.settimeout(timeout)
+        s.sendto(b"\x08\x00\x00\x00\x00\x00\x00\x01barescan", (ip, 0))
+        data, _ = s.recvfrom(1024)
+        return bool(data) and data[0] == 0
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _discovery_connect(ip: str, port: int, timeout: float) -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return "none"
+    try:
+        s.settimeout(timeout)
+        err = s.connect_ex((ip, port))
+    except OSError:
+        return "none"
+    finally:
+        s.close()
+    if err == 0:
+        return "open"
+    return "reset" if err == errno.ECONNREFUSED else "none"
+
+
+def discover_hosts(ips: List[str], timeout: float, trust_open: bool = True) -> Dict[str, str]:
+    up: Dict[str, str] = {}
+    lock = threading.Lock()
+
+    def job(ip: str, port: Optional[int]) -> None:
+        with lock:
+            if ip in up:
+                return
+        if port is None:
+            reason = "icmp" if icmp_echo(ip, timeout) else ""
+        else:
+            outcome = _discovery_connect(ip, port, timeout)
+            reason = {"reset": "tcp-reset", "open": "tcp-open" if trust_open else ""}.get(outcome, "")
+        if reason:
+            with lock:
+                up.setdefault(ip, reason)
+
+    jobs = [(ip, None) for ip in ips] + [(ip, port) for port in DISCOVERY_PORTS for ip in ips]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=DISCOVERY_WORKERS) as ex:
+        for fut in [ex.submit(job, ip, port) for ip, port in jobs]:
+            fut.result()
+    return {ip: up[ip] for ip in ips if ip in up}
+
+
+# ------------------------
 # DNS interception check before the scan
 # ------------------------
 # Some networks answer every DNS query themselves, whatever address it was sent to. A query to
