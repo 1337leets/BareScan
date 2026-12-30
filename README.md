@@ -28,6 +28,7 @@ Minimal, low-noise network service fingerprinting tool using conservative banner
 - MongoDB version from a `buildInfo` command, which works without logging in
 - Elasticsearch and OpenSearch version and cluster name from the JSON reply to `GET /`
 - Docker Engine API version, API level and platform from `GET /version` on port 2375
+- Erlang nodes and their ports from the epmd port mapper on 4369, as RabbitMQ, CouchDB and Elixir applications run it
 - The default port list includes 554, 2375, 5672, 9200, 11211 and 27017, because an exposed database, broker or Docker API is worth finding even in a quick scan
 - Service fingerprinting with canonical product/version extraction
 - Preservation of packaging/revision tokens (e.g. `Debian-5+deb11u5`) in displayed versions
@@ -210,6 +211,7 @@ Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for S
 - DNS: a CHAOS class TXT query for `version.bind`. Many servers hide or refuse it, which is reported as version hidden.
 - NFS: the NULL procedure of NFS version 3. It has no effect on the server and only shows whether the RPC program answers.
 - Redis: one `INFO` command. The version and mode come from the `redis_version` and `redis_mode` lines, and a server that asks for a password or refuses remote clients is reported as such. When another probe's reply already shows Redis, for example its error to an HTTP request on an unusual port, the `INFO` question follows on one more connection. Valkey and Dragonfly, which speak the same protocol, are shown under their own names.
+- Erlang epmd: one `NAMES` request on 4369. The port mapper answers with every Erlang node on the host and its distribution port, such as `rabbit=25672` for RabbitMQ, which shows what else can be reached there. Against a real RabbitMQ 4.4.1 the AMQP probe named the broker and its version, and the epmd probe listed its node.
 - Memcached: the `version` command over TCP. The UDP `stats` request is never sent, because its large reply is what makes Memcached useful for amplification attacks.
 - RTSP: one `OPTIONS` request, the simplest request in the protocol. The product and version come from the `Server` header, also when the product name has spaces, as in `Dahua Rtsp Server/3.0`.
 - AMQP: the AMQP 0-9-1 protocol header. The broker answers with a Connection.Start frame that lists its product and version. The connection is closed before any login. A broker that only speaks AMQP 1.0 answers with its own protocol header instead, as the AMQP 1.0 specification describes, and is shown as `AMQP 1.0 (0-9-1 refused)`.

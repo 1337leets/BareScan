@@ -2127,6 +2127,33 @@ def _handle_redis(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     return _parse_redis(_recv_frame(sock, max(0.5, ctx.timeout), _redis_bulk_len))
 
 
+# ------------------------
+# Erlang epmd: NAMES request
+# ------------------------
+# The Erlang port mapper lists every Erlang node on the host (RabbitMQ, CouchDB, Elixir apps)
+# with its distribution port. Reaching those ports is the first step to talking to a node.
+
+def _parse_epmd(raw: bytes) -> ProbeResult:
+    """The reply is epmd's own port as four bytes, then one line per registered node."""
+    if len(raw) < 4 or raw[:2] != b"\x00\x00":
+        return ProbeResult(text=_preview(raw), raw=raw)
+    rest = raw[4:].decode("latin-1")
+    nodes = re.findall(r"name (\S+) at port (\d+)", rest)
+    if rest.strip() and not nodes:
+        return ProbeResult(text=_preview(raw), raw=raw)
+    text = "epmd " + " ".join(f"{n}={p}" for n, p in nodes) if nodes else "epmd (no nodes registered)"
+    return ProbeResult(service="EPMD", text=text, raw=raw,
+                       fp={"fp_service": "EPMD", "fp_product": "Erlang epmd", "fp_version": ""})
+
+
+def _handle_epmd(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(b"\x00\x01n")
+    except OSError:
+        return ProbeResult()
+    # epmd closes the connection after the list, so the read ends there or at the timeout.
+    return _parse_epmd(_recv_frame(sock, max(0.5, ctx.timeout), lambda buf: None))
+
 # When another probe's reply already names a service, as when Redis answers an HTTP request
 # with -ERR or MongoDB with its plain text note, this probe then asks the question that gives
 # the version.
@@ -2157,6 +2184,7 @@ PROBES: List[Probe] = [
     Probe("amqp-header", None, (5672,), match_banner, handler=_handle_amqp),
     Probe("mongodb-buildinfo", None, (27017,), match_banner, handler=_handle_mongodb),
     Probe("docker-version", _docker_version_payload, (2375,), match_banner),
+    Probe("epmd-names", None, (4369,), match_banner, handler=_handle_epmd),
 ]
 
 _PROBES_BY_NAME: Dict[str, Probe] = {p.name: p for p in PROBES}
