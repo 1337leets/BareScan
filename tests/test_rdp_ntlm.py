@@ -9,13 +9,12 @@ from tests.test_pipeline import run
 
 class TsRequest(unittest.TestCase):
 
-    def test_first_tsrequest_carries_only_the_ntlm_negotiate(self):
-        req = barescan._credssp_negotiate()
-        self.assertEqual(req[0], 0x30)
-        self.assertIn(b"\xa0\x03\x02\x01", req)                     # version
-        self.assertIn(b"NTLMSSP\x00\x01\x00\x00\x00", req)
-        self.assertNotIn(b"NTLMSSP\x00\x03", req)
-        self.assertNotIn(b"\xa2", req[:8])                           # no authInfo
+    def test_first_tsrequest_is_exactly_version_6_with_one_token(self):
+        ntlm = barescan._ntlm_negotiate()
+        expected = (b"\x30\x37" + b"\xa0\x03\x02\x01\x06"
+                    + b"\xa1\x30\x30\x2e\x30\x2c\xa0\x2a\x04\x28" + ntlm)
+        self.assertEqual(len(ntlm), 40)
+        self.assertEqual(barescan._credssp_negotiate(), expected)
 
 
 class Prefix(unittest.TestCase):
@@ -40,12 +39,19 @@ class InTheScan(unittest.TestCase):
         self.assertIn("security=CredSSP", r.text)
         self.assertIn("os=Windows 10 22H2 (build 10.0.19045)", r.text)
         self.assertIn("name=DESKTOP-LAB", r.text)
+        # The Windows details come before the TLS part, so a long certificate name cannot push them off the line.
+        self.assertLess(r.text.index("os="), r.text.index("TLS"))
         self.assertEqual(r.extra["rdp_os_build"], "10.0.19045")
         self.assertIn(b"NTLMSSP\x00\x01", h.requests[0])
 
     def test_no_answer_keeps_the_old_result(self):
+        import time
         with FakeServer(rdp_credssp(None)) as srv:
+            start = time.monotonic()
             r = run(srv, 3389)
+            elapsed = time.monotonic() - start
+        # TLS 1.3 tickets make the socket readable, which must not stretch the wait past the timeout.
+        self.assertLess(elapsed, 1.6)
         self.assertTrue(r.text.startswith("RDP security=CredSSP"))
         self.assertNotIn("os=", r.text)
         self.assertFalse(r.extra)

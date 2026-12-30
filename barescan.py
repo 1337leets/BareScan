@@ -1039,11 +1039,12 @@ def _handle_rdp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
                 res.tls["version"] = ss.version()
             except Exception:
                 pass
-            if line:
-                res.text += f" TLS {line}"
             # With CredSSP the first NTLM round trip names the Windows build and the host.
             if neg.get("selected_code") in (2, 8):
                 try:
+                    # The handshake used a longer timeout. Without the short one a TLS 1.3 session
+                    # ticket, which makes the socket readable, would let one read block that long.
+                    ss.settimeout(max(0.5, ctx.timeout))
                     ss.sendall(_credssp_negotiate())
                     reply = _recv_select_wait(ss, max(0.5, ctx.timeout))
                 except (OSError, ValueError):
@@ -1052,6 +1053,10 @@ def _handle_rdp(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
                 if info:
                     res.extra = info
                     res.text += " " + _ntlm_summary(info, "rdp_")
+            # The certificate details come last, so that a long certificate name cannot push
+            # the Windows details off the console line.
+            if line:
+                res.text += f" TLS {line}"
         finally:
             try:
                 ss.close()
@@ -1268,7 +1273,10 @@ def _credssp_negotiate() -> bytes:
     Windows answers with the NTLM challenge, and the scan stops there.
     """
     token = _ber(0x30, _ber(0xA0, _ber(0x04, _ntlm_negotiate())))
-    return _ber(0x30, _ber(0xA0, b"\x02\x01\x03") + _ber(0xA1, _ber(0x30, token)))
+    # Version 6 is what patched clients send since the CredSSP fix of 2018, so a server that
+    # refuses old clients still answers. The nonce that version needs only comes with pubKeyAuth,
+    # which is never sent here.
+    return _ber(0x30, _ber(0xA0, b"\x02\x01\x06") + _ber(0xA1, _ber(0x30, token)))
 
 
 def _smb_ntlm_details(sock: socket.socket, ctx: ProbeCtx) -> Dict[str, str]:
@@ -4557,7 +4565,8 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
         hops = f"{ping['hops']} hop" + ("" if ping["hops"] == 1 else "s")
         os_guess = {"os_family": ping["os_family"], "os_distro": "", "os_version": ping["os_hint"],
                     "os_version_note": f"from ping TTL {ping['ttl']}, {hops}"}
-    # The build a Windows server reports over SMB is more exact than anything a banner shows.
+    # The build a Windows server reports over SMB or RDP is more exact than anything a banner
+    # shows. SMB comes last in the loop, so its answer wins when both are there.
     for prefix, source in (("rdp_", "RDP"), ("smb_", "SMB")):
         win = next((r for r in results_map.values() if r and r.get(prefix + "os_build")), None)
         if win:

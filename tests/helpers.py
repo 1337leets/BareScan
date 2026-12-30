@@ -632,6 +632,14 @@ def smb_ntlm_server(setup_reply: Optional[bytes], dialect: int = 0x0311, netbios
     return h
 
 
+def _der(tag: int, value: bytes) -> bytes:
+    n = len(value)
+    if n < 0x80:
+        return bytes([tag, n]) + value
+    lb = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(lb)]) + lb + value
+
+
 def rdp_credssp(challenge: Optional[bytes], selected: int = 2):
     """RDP server that picks CredSSP, finishes TLS and answers the first TSRequest with an NTLM challenge."""
     def h(sock, srv):
@@ -648,9 +656,8 @@ def rdp_credssp(challenge: Optional[bytes], selected: int = 2):
                 got = b""
             h.requests.append(got)
             if got and challenge is not None:
-                t.sendall(b"\x30\x82" + struct.pack(">H", len(challenge) + 13)
-                          + b"\xa0\x03\x02\x01\x06\xa1\x82" + struct.pack(">H", len(challenge) + 2)
-                          + b"\x04" + bytes([0]) + challenge)
+                token = _der(0x30, _der(0xA0, _der(0x04, challenge)))
+                t.sendall(_der(0x30, _der(0xA0, b"\x02\x01\x06") + _der(0xA1, _der(0x30, token))))
             _drain(t)
         finally:
             t.close()
