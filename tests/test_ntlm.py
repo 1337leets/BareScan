@@ -46,7 +46,6 @@ class Challenge(unittest.TestCase):
         self.assertEqual(barescan.windows_release(10, 0, 19045), "Windows 10 22H2")
         self.assertEqual(barescan.windows_release(10, 0, 22621), "Windows 11 22H2 or 23H2")
         self.assertEqual(barescan.windows_release(10, 0, 20348), "Windows Server 2022")
-        self.assertEqual(barescan.windows_release(6, 1, 7601), "Windows 7 SP1 / Server 2008 R2 SP1")
         self.assertEqual(barescan.windows_release(10, 0, 30000), "Windows 10.0 build 30000")
 
     def test_build_zero_is_not_windows(self):
@@ -111,9 +110,6 @@ class InTheScan(unittest.TestCase):
         self.assertIn("os=Windows 10 22H2", r.text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class Record(unittest.TestCase):
 
@@ -150,3 +146,41 @@ class OsGuess(unittest.TestCase):
         self.assertEqual(data["os_guess"]["os_version_note"], "from SMB")
         rec = [r for r in data["results"] if r["port"] == 445][0]
         self.assertEqual(rec["smb_name"], "DESKTOP-LAB")
+
+
+class Names(unittest.TestCase):
+
+    def test_release_names_are_written_out(self):
+        self.assertEqual(barescan.windows_release(6, 1, 7601), "Windows 7 SP1 / Windows Server 2008 R2 SP1")
+        self.assertEqual(barescan.windows_release(6, 0, 6000), "Windows Vista")
+        self.assertEqual(barescan.windows_release(10, 0, 14393), "Windows 10 1607 / Windows Server 2016")
+        self.assertEqual(barescan.windows_release(10, 0, 26100), "Windows 11 24H2 or 25H2 / Windows Server 2025")
+        self.assertEqual(barescan.windows_release(10, 0, 26200), "Windows 11 25H2")
+        for name in barescan._WINDOWS_BUILDS.values():
+            for part in name.split(" / "):
+                self.assertTrue(part.startswith("Windows "), name)
+
+    def test_iis_versions_map_to_windows(self):
+        cases = {"5.1": "Windows XP (NT 5.1)", "6.0": "Windows Server 2003 (NT 5.2)",
+                 "7.5": "Windows 7 / Windows Server 2008 R2 (NT 6.1)",
+                 "8.5": "Windows 8.1 / Windows Server 2012 R2 (NT 6.3)",
+                 "10.0": "Windows 10 / Windows 11 / Windows Server 2016 or later (NT 10.0)"}
+        for iis, name in cases.items():
+            g = barescan.os_guess_from_banners([f"HTTP/1.1 200 OK\r\nServer: Microsoft-IIS/{iis}\r\n"])
+            self.assertEqual(g["os_version"], name, iis)
+        g = barescan.os_guess_from_banners(["Server: Microsoft-IIS/11.0"])
+        self.assertEqual(g["os_version"], "Windows (IIS 11.0)")
+
+    def test_samba_host_name_does_not_drive_the_os_guess(self):
+        names = {1: "UBUNTU-OLD", 2: "WORKGROUP"}
+        setup = smb2_session_setup_response(ntlm_challenge(version=(6, 1, 0), names=names))
+        with FakeServer(smb_ntlm_server(setup)) as srv:
+            r = run(srv, 445)
+        self.assertIn("name=UBUNTU-OLD", r.text)
+        rec = {"proto": "tcp", "port": 445, "state": "open", "service": "SMB",
+               "banner": r.text, "probe_summary": r.text, **(r.extra or {})}
+        self.assertEqual(barescan._os_guess_text(rec, r.text), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -101,15 +101,16 @@ PRODUCT_PATTERNS: List[Tuple[re.Pattern, str, Optional[int]]] = [
 ]
 
 # Common IIS -> Windows mapping for os_guess
+# IIS version, as the Server header shows it, to the Windows release it shipped with
 IIS_TO_WINDOWS = {
-    "5.0": "Windows NT 5.0",
-    "5.1": "Windows NT 5.1 (XP)",
-    "5.2": "Windows NT 5.2 (Server 2003)",
-    "6.0": "Windows NT 6.0 (Vista/Server 2008)",
-    "6.1": "Windows NT 6.1 (7/Server 2008 R2)",
-    "6.2": "Windows NT 6.2 (8/Server 2012)",
-    "6.3": "Windows NT 6.3 (8.1/Server 2012 R2)",
-    "10.0": "Windows NT 10.0"
+    "5.0": "Windows 2000 (NT 5.0)",
+    "5.1": "Windows XP (NT 5.1)",
+    "6.0": "Windows Server 2003 (NT 5.2)",
+    "7.0": "Windows Vista / Windows Server 2008 (NT 6.0)",
+    "7.5": "Windows 7 / Windows Server 2008 R2 (NT 6.1)",
+    "8.0": "Windows 8 / Windows Server 2012 (NT 6.2)",
+    "8.5": "Windows 8.1 / Windows Server 2012 R2 (NT 6.3)",
+    "10.0": "Windows 10 / Windows 11 / Windows Server 2016 or later (NT 10.0)",
 }
 
 # ------------------------
@@ -879,7 +880,7 @@ class ProbeResult:
     connections: int = 0
     fp: Optional[Dict[str, str]] = None
     deep_skipped: bool = False
-    # extra fields a handler wants in the port record, such as the Windows details from SMB
+    # Extra fields a handler adds to the port record, such as the Windows details from SMB.
     extra: Optional[Dict[str, str]] = None
 
 
@@ -1166,19 +1167,20 @@ _NTLM_FLAGS = (0x00000001 | 0x00000004 | 0x00000200 | 0x00008000 | 0x00080000
 _NTLM_AV_NAMES = {1: "smb_name", 2: "smb_domain", 3: "smb_dns_name", 4: "smb_dns_domain"}
 
 # Builds that name one release. A build shared by a client and a server release names both.
-# Releases that came as enablement packages (Windows 10 20H2 to 22H2, Windows 11 23H2) can
+# Releases that came as enablement packages (Windows 10 20H2 to 22H2, Windows 11 23H2 and 25H2) can
 # still report the build they sit on, so those base builds name the whole range.
 _WINDOWS_BUILDS = {
-    6000: "Windows Vista / Server 2008", 6001: "Windows Vista SP1 / Server 2008",
-    6002: "Windows Vista SP2 / Server 2008 SP2", 7600: "Windows 7 / Server 2008 R2",
-    7601: "Windows 7 SP1 / Server 2008 R2 SP1", 9200: "Windows 8 / Server 2012",
-    9600: "Windows 8.1 / Server 2012 R2", 10240: "Windows 10 1507", 10586: "Windows 10 1511",
-    14393: "Windows 10 1607 / Server 2016", 15063: "Windows 10 1703", 16299: "Windows 10 1709",
-    17134: "Windows 10 1803", 17763: "Windows 10 1809 / Server 2019", 18362: "Windows 10 1903",
-    18363: "Windows 10 1909", 19041: "Windows 10 2004 to 22H2", 19042: "Windows 10 20H2",
-    19043: "Windows 10 21H1", 19044: "Windows 10 21H2", 19045: "Windows 10 22H2",
-    20348: "Windows Server 2022", 22000: "Windows 11 21H2", 22621: "Windows 11 22H2 or 23H2",
-    22631: "Windows 11 23H2", 26100: "Windows 11 24H2 / Server 2025",
+    6000: "Windows Vista", 6001: "Windows Vista SP1 / Windows Server 2008",
+    6002: "Windows Vista SP2 / Windows Server 2008 SP2", 6003: "Windows Server 2008 SP2",
+    7600: "Windows 7 / Windows Server 2008 R2", 7601: "Windows 7 SP1 / Windows Server 2008 R2 SP1",
+    9200: "Windows 8 / Windows Server 2012", 9600: "Windows 8.1 / Windows Server 2012 R2",
+    10240: "Windows 10 1507", 10586: "Windows 10 1511", 14393: "Windows 10 1607 / Windows Server 2016",
+    15063: "Windows 10 1703", 16299: "Windows 10 1709", 17134: "Windows 10 1803",
+    17763: "Windows 10 1809 / Windows Server 2019", 18362: "Windows 10 1903", 18363: "Windows 10 1909",
+    19041: "Windows 10 2004 to 22H2", 19042: "Windows 10 20H2", 19043: "Windows 10 21H1",
+    19044: "Windows 10 21H2", 19045: "Windows 10 22H2", 20348: "Windows Server 2022",
+    22000: "Windows 11 21H2", 22621: "Windows 11 22H2 or 23H2", 22631: "Windows 11 23H2",
+    26100: "Windows 11 24H2 or 25H2 / Windows Server 2025", 26200: "Windows 11 25H2",
 }
 
 
@@ -2117,7 +2119,7 @@ def _tls_session(sock: socket.socket, ctx: ProbeCtx, inner: Probe, res: ProbeRes
         except (OSError, ValueError):
             r = ProbeResult()
         if r.service:
-            res.raw, res.text, res.fp = r.raw, r.text, r.fp
+            res.raw, res.text, res.fp, res.extra = r.raw, r.text, r.fp, r.extra
             res.service, res.probe = tls_service_name(r.service), f"tls+{inner.name}"
             return True
         raw = r.raw
@@ -2800,7 +2802,7 @@ def os_guess_from_banners(all_banners_texts: List[str]) -> Optional[Dict[str, st
     m_iis = re.search(r"microsoft[- ]?iis/?\s*([0-9\.]+)", joined, flags=re.I)
     if m_iis:
         v = m_iis.group(1)
-        mapped = IIS_TO_WINDOWS.get(v, f"Windows NT {v}")
+        mapped = IIS_TO_WINDOWS.get(v, f"Windows (IIS {v})")
         return {"os_family": "Windows", "os_distro": "Windows", "os_version": mapped}
 
     # CentOS/RedHat
@@ -4031,6 +4033,16 @@ def retry_udp(ip: str, ports: List[int], timeout: float, dns_query_for: Optional
 # ------------------------
 # Main
 # ------------------------
+def _os_guess_text(rec: Dict[str, Any], banner_text: str) -> str:
+    """
+    The text a record adds to the banner OS guess. An SMB summary with host and domain names
+    adds nothing, so that a machine called UBUNTU-OLD is not taken for an Ubuntu host.
+    """
+    if rec.get("smb_name") or rec.get("smb_domain"):
+        return ""
+    return banner_text
+
+
 def render_record(rec: Dict[str, Any], args: argparse.Namespace, clean_host: str,
                   all_banner_texts: List[str]) -> str:
     """Fill fingerprint and preview fields of a result and return its console line."""
@@ -4042,8 +4054,9 @@ def render_record(rec: Dict[str, Any], args: argparse.Namespace, clean_host: str
         except Exception:
             banner_text = repr(rec["_raw_banner"])
 
-    if banner_text:
-        all_banner_texts.append(banner_text)
+    guess_text = _os_guess_text(rec, banner_text)
+    if guess_text:
+        all_banner_texts.append(guess_text)
 
     # fingerprinting when requested
     if args.fingerprint:
