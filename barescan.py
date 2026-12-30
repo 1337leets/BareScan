@@ -868,6 +868,8 @@ class ProbeCtx:
     timeout: float
     # run_probes sets this so a handler can open one more counted connection
     dial: Optional[Callable[[], socket.socket]] = None
+    # the port being probed, for handlers that act differently on their own port
+    port: Optional[int] = None
 
 
 @dataclass
@@ -1779,8 +1781,10 @@ def _parse_rtsp(raw: bytes) -> ProbeResult:
             break
     product, version = server, ""
     # "Dahua Rtsp Server/3.0" keeps its spaces before the slash, "GStreamer RTSP server 1.22.0" has no slash.
-    m = re.match(r"^([^/(]+?)/v?(\d[\w.\-]*)", server) or \
-        re.match(r"^([^/\s]+)[/ ](?:.*?\s)??v?(\d[\w.\-]*)", server)
+    m = re.match(r"^([^/(]+?)/v?(\d[\w.\-]*)", server)
+    if m and (not m.group(1).strip() or re.search(r"(?:^|\s)v?\d", m.group(1))):
+        m = None    # a version already stands before the slash, as in "GStreamer RTSP server 1.22.0 libfoo/2.0"
+    m = m or re.match(r"^([^/\s]+)[/ ](?:.*?\s)??v?(\d[\w.\-]*)", server)
     if m:
         product, version = m.group(1).strip(), m.group(2)
     text = " ".join(x for x in ("RTSP", product, version) if x)
@@ -1845,7 +1849,7 @@ def _amqp_strings(table: bytes) -> Dict[str, str]:
 def _parse_amqp(raw: bytes) -> ProbeResult:
     empty = {"fp_service": "AMQP", "fp_product": "", "fp_version": ""}
     if raw.startswith(b"AMQP") and len(raw) >= 8:
-        # An AMQP 1.0 broker answers with its own header, protocol 0 (plain) or 3 (SASL).
+        # An AMQP 1.0 broker answers with its own header, protocol 0 (plain), 2 (TLS) or 3 (SASL).
         if raw[4] in (0, 2, 3) and raw[5:8] == b"\x01\x00\x00":
             return ProbeResult(service="AMQP", text="AMQP 1.0 (0-9-1 refused)", raw=raw,
                                fp={"fp_service": "AMQP 1.0", "fp_product": "", "fp_version": ""})
@@ -1948,6 +1952,9 @@ def _parse_mongodb(raw: bytes) -> ProbeResult:
 
 
 def _peer_closed(sock: socket.socket) -> bool:
+    # A TLS socket cannot peek, and a plain fallback connection would be wrong for it anyway.
+    if isinstance(sock, ssl.SSLSocket):
+        return False
     try:
         readable, _, _ = select.select([sock], [], [], 0)
         return bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
@@ -1981,9 +1988,13 @@ def _handle_mongodb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
         return ProbeResult()
     reply = _recv_frame(sock, max(0.5, ctx.timeout), _mongo_len)
     res = _parse_mongodb(reply)
-    # MongoDB before 3.6 does not know OP_MSG and drops the connection. Only then is one more
-    # connection worth it, so a port that simply stays silent costs nothing extra.
-    if res.service or reply or ctx.dial is None or not _peer_closed(sock):
+    # MongoDB before 3.6 does not answer OP_MSG. On its own port the old OP_QUERY form is then
+    # tried on one more connection. On other ports, which --deep also probes, that only happens
+    # when the server closed the connection, so a port that just stays silent costs nothing extra.
+    if res.service or reply or ctx.dial is None or isinstance(sock, ssl.SSLSocket):
+        return res
+    own_port = ctx.port in _PROBES_BY_NAME["mongodb-buildinfo"].ports
+    if not own_port and not _peer_closed(sock):
         return res
     try:
         s2 = ctx.dial()
@@ -2012,14 +2023,14 @@ def _complete_json_body(sock: socket.socket, raw: bytes, wait: float) -> bytes:
     if not sep:
         return raw
     lower = head.lower()
-    m = re.search(rb"\r\ncontent-length:\s*(\d+)", lower)
-    if b"json" not in lower or not m:
+    m = re.search(rb"\r\ncontent-length:[ \t]*(\d+)", lower)
+    if not re.search(rb"\r\ncontent-type:[^\r\n]*json", lower) or not m:
         return raw
     missing = int(m.group(1)) - len(body)
     if missing <= 0 or len(raw) + missing > MAX_BANNER_BYTES:
         return raw
     more = _recv_frame(sock, wait, lambda buf: missing)
-    return raw + more
+    return (raw + more)[:MAX_BANNER_BYTES]
 
 
 def _http_api(raw: bytes) -> Optional[Tuple[str, str, Dict[str, str]]]:
@@ -2224,6 +2235,8 @@ def _tls_session(sock: socket.socket, ctx: ProbeCtx, inner: Probe, res: ProbeRes
         name = inner.name
     elif not raw:
         raw = _exchange(ss, inner, ctx, _reply_wait(inner, port, ctx))
+        if inner.match(raw) == "HTTP":
+            raw = _complete_json_body(ss, raw, max(0.5, ctx.timeout))
         name = inner.name
     if raw:
         res.raw, res.text = raw, _preview(raw)
@@ -2280,7 +2293,7 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
         res.connections += 1
         return s
 
-    ctx = dataclasses.replace(ctx, dial=new_conn)
+    ctx = dataclasses.replace(ctx, dial=new_conn, port=port)
     try:
         sock = first_sock
         skip_tls = False

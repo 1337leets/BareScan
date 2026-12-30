@@ -4,6 +4,7 @@ import json
 import struct
 import time
 import unittest
+from unittest import mock
 
 import barescan
 from tests.helpers import FakeServer, _drain, bson, recorder
@@ -34,6 +35,10 @@ class RtspNames(unittest.TestCase):
         fp = self.fp(b"Dahua Rtsp Server/3.0")
         self.assertEqual((fp["fp_product"], fp["fp_version"]), ("Dahua Rtsp Server", "3.0"))
 
+    def test_version_before_a_later_slash_is_kept(self):
+        fp = self.fp(b"GStreamer RTSP server 1.22.0 libfoo/2.0")
+        self.assertEqual((fp["fp_product"], fp["fp_version"]), ("GStreamer", "1.22.0"))
+
     def test_earlier_cases_still_hold(self):
         self.assertEqual(self.fp(b"VLC/3.0.18 (LIVE555 Streaming Media v2016.11.28)")["fp_version"], "3.0.18")
         fp = self.fp(b"GStreamer RTSP server 1.22.0")
@@ -50,10 +55,15 @@ def old_mongo(sock, srv):
     old_mongo.opcodes.append(opcode)
     if opcode != 2004:
         return
+    old_mongo_reply(sock, req)
+    _drain(sock)
+
+
+def old_mongo_reply(sock, req):
+    rid = struct.unpack("<i", req[4:8])[0]
     doc = bson([("version", "3.4.24"), ("ok", 1.0)])
     body = struct.pack("<iqii", 0, 0, 0, 1) + doc
     sock.sendall(struct.pack("<iiii", 16 + len(body), 9, rid, 1) + body)
-    _drain(sock)
 
 
 class OldMongo(unittest.TestCase):
@@ -66,15 +76,33 @@ class OldMongo(unittest.TestCase):
         self.assertEqual(r.text, "MongoDB 3.4.24")
         self.assertEqual(old_mongo.opcodes, [2013, 2004])
 
-    def test_silent_port_gets_no_second_connection(self):
+    def test_silent_server_on_its_own_port_is_asked_the_old_way(self):
+        def silent_then_legacy(sock, srv):
+            req = sock.recv(4096)
+            if len(req) >= 16 and struct.unpack("<i", req[12:16])[0] == 2004:
+                old_mongo_reply(sock, req)
+            _drain(sock)
+        with FakeServer(silent_then_legacy) as srv:
+            r = run(srv, 27017, timeout=0.3)
+        self.assertEqual(r.text, "MongoDB 3.4.24")
+
+    def test_silent_odd_port_in_deep_gets_no_extra_connection(self):
         def silent(sock, srv):
             _drain(sock)
         with FakeServer(silent) as srv:
-            r = run(srv, 27017, timeout=0.3)
+            barescan.tcp_probe("127.0.0.1", srv.port, 0.3, None, deep=True)
             seen = srv.connections
-        self.assertEqual(r.service, "")
-        # The pipeline already tries TLS on a second connection, and the MongoDB fallback adds none.
-        self.assertEqual(seen, 2)
+        with mock.patch.object(barescan, "_mongo_legacy_request", side_effect=AssertionError("legacy sent")):
+            with FakeServer(silent) as srv:
+                barescan.tcp_probe("127.0.0.1", srv.port, 0.3, None, deep=True)
+                self.assertEqual(srv.connections, seen)
+
+    def test_peer_closed_is_false_for_tls_sockets(self):
+        import ssl
+        class FakeTls(ssl.SSLSocket):
+            def __init__(self):
+                pass
+        self.assertFalse(barescan._peer_closed(FakeTls()))
 
 
 def split_http(body: bytes, ctype=b"application/json"):
@@ -95,6 +123,24 @@ ES_BODY = json.dumps({"cluster_name": "c", "version": {"number": "8.11.1"},
 
 
 class SplitHttp(unittest.TestCase):
+
+    def test_json_word_outside_content_type_does_not_wait(self):
+        raw = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nLink: </manifest.json>; rel=manifest\r\n"
+               b"Content-Length: 9000\r\n\r\n<html>")
+        start = time.monotonic()
+        self.assertEqual(barescan._complete_json_body(None, raw, 1.0), raw)
+        self.assertLess(time.monotonic() - start, 0.1)
+
+    def test_body_over_announced_length_stays_under_the_cap(self):
+        def flood(sock, srv):
+            sock.recv(4096)
+            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{")
+            time.sleep(0.1)
+            sock.sendall(b"x" * 100000)
+            _drain(sock)
+        with FakeServer(flood) as srv:
+            r = run(srv, 9200)
+        self.assertLessEqual(len(r.raw), barescan.MAX_BANNER_BYTES)
 
     def test_json_body_that_comes_later_is_read(self):
         with FakeServer(split_http(ES_BODY)) as srv:
