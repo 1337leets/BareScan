@@ -16,7 +16,7 @@ def rec(proto, port, state):
     return {"proto": proto, "port": port, "service": "", "state": state, "banner": ""}
 
 
-def run_main(args, proxy_suspected=False, dns_answered=False, target="127.0.0.1"):
+def run_main(args, proxy_suspected=False, dns_answered=False, target="127.0.0.1", udp_state="open|filtered"):
     def proxy(ip, ports, timeout):
         return {"ports": list(ports), "results": [], "suspected": proxy_suspected}
 
@@ -32,7 +32,7 @@ def run_main(args, proxy_suspected=False, dns_answered=False, target="127.0.0.1"
                 mock.patch.object(barescan, "dns_intercept_check", dns), \
                 mock.patch.object(barescan, "resolve_target", lambda h: "127.0.0.1"), \
                 mock.patch.object(barescan, "tcp_scan_one", lambda ip, port, *a, **k: rec("tcp", port, "closed")), \
-                mock.patch.object(barescan, "udp_scan_one", lambda ip, port, *a, **k: rec("udp", port, "open|filtered")), \
+                mock.patch.object(barescan, "udp_scan_one", lambda ip, port, *a, **k: rec("udp", port, udp_state)), \
                 contextlib.redirect_stdout(buf):
             barescan.main()
         data = None
@@ -77,6 +77,28 @@ class UrlPort(unittest.TestCase):
         self.assertEqual(ports_of(data, "udp"), sorted(barescan.UDP_PORTS))
 
 
+class UrlPortReviewFixes(unittest.TestCase):
+
+    def test_host_port_without_scheme_applies_to_both(self):
+        _, data = run_main(["--udp"], target="10.0.0.1:53")
+        self.assertEqual(ports_of(data, "tcp"), [53])
+        self.assertEqual(ports_of(data, "udp"), [53])
+
+    def test_port_is_kept_in_a_udp_only_scan(self):
+        for target in ("10.0.0.1:53", "http://kein.example:5060/"):
+            _, data = run_main(["--udp-only"], target=target)
+            self.assertEqual(ports_of(data, "udp"), [int(target.rstrip("/").rsplit(":", 1)[1])], target)
+
+
+class RtspNoWarning(unittest.TestCase):
+
+    def test_rtsp_parse_prints_no_deprecation_warning(self):
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            barescan._parse_rtsp(b"RTSP/1.0 200 OK\r\nServer: X/1.0\r\n\r\n")
+
+
 class JsonPortLists(unittest.TestCase):
 
     def test_tcp_and_udp_port_lists_in_json(self):
@@ -94,10 +116,15 @@ class JsonPortLists(unittest.TestCase):
 class WarningsInSummary(unittest.TestCase):
 
     def test_proxy_and_dns_warnings_repeat_in_summary(self):
-        out, _ = run_main(["--udp", "-p", "53"], proxy_suspected=True, dns_answered=True)
+        out, _ = run_main(["--udp", "-p", "53"], proxy_suspected=True, dns_answered=True, udp_state="open")
         summary = out.split("--- Scan summary ---")[1]
-        self.assertIn("[!] SYN proxy suspected on the local network, open TCP ports may be fake", summary)
-        self.assertIn("[!] The local network answered a DNS query itself, UDP 53 may not be the target", summary)
+        self.assertIn("[!] The local network probably answers every TCP connection itself (SYN proxy), so open TCP ports may be fake", summary)
+        self.assertIn("[!] The local network answered a DNS query itself, so a UDP 53 answer may not come from the target", summary)
+
+    def test_dns_summary_line_only_when_udp53_open(self):
+        out, _ = run_main(["--udp-only", "-p", "53"], dns_answered=True)
+        summary = out.split("--- Scan summary ---")[1]
+        self.assertNotIn("answered a DNS query itself", summary)
 
     def test_no_summary_warning_without_findings(self):
         out, _ = run_main(["--udp", "-p", "53"])

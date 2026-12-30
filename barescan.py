@@ -1593,7 +1593,7 @@ def _rtsp_options_payload(ctx: ProbeCtx) -> bytes:
 def _parse_rtsp(raw: bytes) -> ProbeResult:
     if not raw.startswith(b"RTSP/1.0"):
         return ProbeResult(text=_preview(raw), raw=raw)
-    head = re.split(rb"\r?\n\r?\n", raw, 1)[0].decode("latin-1")
+    head = re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[0].decode("latin-1")
     server = ""
     for line in head.splitlines()[1:]:
         name, sep, value = line.partition(":")
@@ -3901,7 +3901,7 @@ def main() -> None:
     if args.udp_only:
         scan_udp = True; scan_tcp = False
     elif args.udp or args.udp_ports:
-        # Giving UDP ports is a request to scan UDP, so it turns UDP on next to TCP
+        # Giving UDP ports is a request to scan UDP, so it turns UDP on next to TCP.
         scan_udp = True; scan_tcp = True
 
     # --- URL parsing ---
@@ -3915,8 +3915,14 @@ def main() -> None:
     # If user gave a raw URL, show both original and resolved form
     display_target = args.target if args.target != clean_host else clean_host
 
-    # A port in the URL names a TCP service, so it replaces only the TCP list
-    url_tcp_ports = [url_port] if url_port and not args.ports else None
+    # A port in an http or https URL names a web service, so in a TCP+UDP scan it replaces only
+    # the TCP list. A bare host:port, or any port in a UDP-only scan, works like -p.
+    url_tcp_ports = None
+    if url_port and not args.ports:
+        if url_scheme and not args.udp_only:
+            url_tcp_ports = [url_port]
+        else:
+            args.ports = str(url_port)
 
     try:
         ip = resolve_target(clean_host)
@@ -4229,11 +4235,13 @@ def main() -> None:
             print(f"[!] Many no-data ports - upstream SYN-proxy or tarpit likely.")
     if intercept_flagged > 0:
         print(f"[!] ISP intercept suspected: {intercept_flagged} port(s) redirected off-target.")
-    # The warnings from before the scan can scroll away in a long scan, so they are repeated here
+    # The warnings from before the scan can scroll away in a long scan, so they are repeated here.
     if proxy_res is not None and proxy_res["suspected"]:
-        print("[!] SYN proxy suspected on the local network, open TCP ports may be fake")
-    if dns_res is not None and dns_res["answered"]:
-        print("[!] The local network answered a DNS query itself, UDP 53 may not be the target")
+        print("[!] The local network probably answers every TCP connection itself (SYN proxy), "
+              "so open TCP ports may be fake")
+    udp53 = results_map.get(("udp", 53))
+    if dns_res is not None and dns_res["answered"] and udp53 and udp53.get("state") == "open":
+        print("[!] The local network answered a DNS query itself, so a UDP 53 answer may not come from the target")
     if tarpit is not None and scan_tcp and tarpit.stats()["skipped"] > 0:
         print(f"Tarpit: probing skipped on {tarpit.stats()['skipped']} open ports")
     if deep_budget is not None and scan_tcp and deep_budget.stats()["skipped"] > 0:
