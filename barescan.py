@@ -1166,6 +1166,8 @@ _NTLM_FLAGS = (0x00000001 | 0x00000004 | 0x00000200 | 0x00008000 | 0x00080000
 _NTLM_AV_NAMES = {1: "smb_name", 2: "smb_domain", 3: "smb_dns_name", 4: "smb_dns_domain"}
 
 # Builds that name one release. A build shared by a client and a server release names both.
+# Releases that came as enablement packages (Windows 10 20H2 to 22H2, Windows 11 23H2) can
+# still report the build they sit on, so those base builds name the whole range.
 _WINDOWS_BUILDS = {
     6000: "Windows Vista / Server 2008", 6001: "Windows Vista SP1 / Server 2008",
     6002: "Windows Vista SP2 / Server 2008 SP2", 7600: "Windows 7 / Server 2008 R2",
@@ -1173,9 +1175,9 @@ _WINDOWS_BUILDS = {
     9600: "Windows 8.1 / Server 2012 R2", 10240: "Windows 10 1507", 10586: "Windows 10 1511",
     14393: "Windows 10 1607 / Server 2016", 15063: "Windows 10 1703", 16299: "Windows 10 1709",
     17134: "Windows 10 1803", 17763: "Windows 10 1809 / Server 2019", 18362: "Windows 10 1903",
-    18363: "Windows 10 1909", 19041: "Windows 10 2004", 19042: "Windows 10 20H2",
+    18363: "Windows 10 1909", 19041: "Windows 10 2004 to 22H2", 19042: "Windows 10 20H2",
     19043: "Windows 10 21H1", 19044: "Windows 10 21H2", 19045: "Windows 10 22H2",
-    20348: "Windows Server 2022", 22000: "Windows 11 21H2", 22621: "Windows 11 22H2",
+    20348: "Windows Server 2022", 22000: "Windows 11 21H2", 22621: "Windows 11 22H2 or 23H2",
     22631: "Windows 11 23H2", 26100: "Windows 11 24H2 / Server 2025",
 }
 
@@ -1253,7 +1255,10 @@ def _smb_probe(sock: socket.socket, ctx: ProbeCtx, netbios: bool) -> ProbeResult
         if info:
             res.extra = info
             parts = [f"os={info['smb_os']} (build {info['smb_os_build']})"] if "smb_os" in info else []
-            parts += [f"{k}={info['smb_' + k]}" for k in ("name", "domain") if info.get("smb_" + k)]
+            parts += [f"name={info['smb_name']}"] if info.get("smb_name") else []
+            # A machine outside a domain reports its own name as the domain.
+            if info.get("smb_domain") and info.get("smb_domain") != info.get("smb_name"):
+                parts.append(f"domain={info['smb_domain']}")
             res.text += " " + " ".join(parts)
     if not _smb_needs_fallback(res) or ctx.dial is None:
         return res
@@ -2848,8 +2853,8 @@ def console_preview_from_banner(banner_text: str, port: int) -> str:
     return first
 
 def _sanitize_console(s: str, max_len: int = 100) -> str:
-    """Strip non-printable bytes for safe terminal display."""
-    return "".join(c if 0x20 <= ord(c) < 0x7f else "." for c in s)[:max_len]
+    """Replace control and formatting characters for safe terminal display. Letters such as ç stay."""
+    return "".join(c if c.isprintable() else "." for c in s)[:max_len]
 
 def format_line(rec: Dict[str, Any], show_preview: bool = False, preview_text: str = "") -> str:
     proto = rec.get("proto", "?").upper()
@@ -2866,7 +2871,7 @@ def format_line(rec: Dict[str, Any], show_preview: bool = False, preview_text: s
     service_part = f"({svc}" + (f" / {proto_ver}" if proto_ver else "") + ")"
     base = f"[{display_state:15}] {proto:3} {port:5d} {service_part}"
     if rec.get("probe_summary"):
-        base += f"  / {_sanitize_console(rec.get('probe_summary'))}"
+        base += f"  / {_sanitize_console(rec.get('probe_summary'), 200)}"
     elif rec.get("fp_product"):
         ver = rec.get("fp_version", "")
         prod_str = rec.get("fp_product")
@@ -4418,6 +4423,12 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
 
     # OS guess
     os_guess = os_guess_from_banners(all_banner_texts) if all_banner_texts else None
+    # The build a Windows server reports over SMB is more exact than anything a banner shows.
+    smb_rec = next((r for r in results_map.values() if r and r.get("smb_os_build")), None)
+    if smb_rec:
+        os_guess = {"os_family": "Windows", "os_distro": "Windows",
+                    "os_version": f"{smb_rec['smb_os']} (build {smb_rec['smb_os_build']})",
+                    "os_version_note": "from SMB"}
     if os_guess:
         family = os_guess.get("os_family", "")
         distro = os_guess.get("os_distro", "")

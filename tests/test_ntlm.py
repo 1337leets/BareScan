@@ -41,7 +41,10 @@ class Challenge(unittest.TestCase):
                                 "smb_dns_name": "desktop-lab", "smb_dns_domain": "lab.local"})
 
     def test_release_names(self):
-        self.assertEqual(barescan.windows_release(10, 0, 22631), "Windows 11 23H2")
+        # Releases shipped as enablement packages can report the build of the release they sit on.
+        self.assertEqual(barescan.windows_release(10, 0, 19041), "Windows 10 2004 to 22H2")
+        self.assertEqual(barescan.windows_release(10, 0, 19045), "Windows 10 22H2")
+        self.assertEqual(barescan.windows_release(10, 0, 22621), "Windows 11 22H2 or 23H2")
         self.assertEqual(barescan.windows_release(10, 0, 20348), "Windows Server 2022")
         self.assertEqual(barescan.windows_release(6, 1, 7601), "Windows 7 SP1 / Server 2008 R2 SP1")
         self.assertEqual(barescan.windows_release(10, 0, 30000), "Windows 10.0 build 30000")
@@ -57,6 +60,10 @@ class Challenge(unittest.TestCase):
     def test_unicode_names(self):
         info = barescan.parse_ntlm_challenge(ntlm_challenge(names={1: "ÇALIŞMA-PC", 2: "EV"}))
         self.assertEqual(info["smb_name"], "ÇALIŞMA-PC")
+        line = barescan.format_line({"proto": "tcp", "port": 445, "state": "open", "service": "SMB",
+                                     "probe_summary": "SMB 3.1.1 name=ÇALIŞMA-PC"})
+        self.assertIn("name=ÇALIŞMA-PC", line)
+        self.assertEqual(barescan._sanitize_console("a\x1b[31mb\u202ec"), "a.[31mb.c")
 
     def test_challenge_truncations(self):
         full = ntlm_challenge()
@@ -79,6 +86,16 @@ class InTheScan(unittest.TestCase):
         self.assertIn("os=Windows 10 22H2 (build 10.0.19045)", r.text)
         self.assertIn("name=DESKTOP-LAB", r.text)
         self.assertEqual(r.extra["smb_os_build"], "10.0.19045")
+
+    def test_standalone_machine_domain_not_repeated_and_not_cut(self):
+        names = {1: "DESKTOP-7JDC46N", 2: "DESKTOP-7JDC46N", 3: "DESKTOP-7JDC46N", 4: "DESKTOP-7JDC46N"}
+        setup = smb2_session_setup_response(ntlm_challenge(version=(10, 0, 19041), names=names))
+        with FakeServer(smb_ntlm_server(setup)) as srv:
+            r = run(srv, 445)
+        self.assertTrue(r.text.endswith("name=DESKTOP-7JDC46N"), r.text)
+        line = barescan.format_line({"proto": "tcp", "port": 445, "state": "open", "service": "SMB",
+                                     "probe_summary": r.text})
+        self.assertIn("name=DESKTOP-7JDC46N", line)
 
     def test_session_setup_refused_keeps_smb_result(self):
         for reply in (None, smb2_session_setup_response(b"", status=0xC0000022),
@@ -104,3 +121,32 @@ class Record(unittest.TestCase):
         with FakeServer(smb_ntlm_server(SETUP)) as srv:
             res = barescan.tcp_probe("127.0.0.1", srv.port, 0.5, None, deep=True)
         self.assertEqual(res.extra["smb_name"], "DESKTOP-LAB")
+
+
+class OsGuess(unittest.TestCase):
+
+    def run_main(self, records):
+        import contextlib, io, json, os, sys, tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "o.json")
+            argv = ["barescan.py", "127.0.0.1", "-p", ",".join(str(r["port"]) for r in records), "-t", "0.3",
+                    "--no-retry-filtered", "--no-proxy-check", "--json", out]
+            by_port = {r["port"]: r for r in records}
+            buf = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(barescan, "tcp_scan_one", lambda ip, port, *a, **k: dict(by_port[port])), \
+                    contextlib.redirect_stdout(buf):
+                barescan.main()
+            return buf.getvalue(), json.load(open(out))
+
+    def test_smb_build_sets_the_os_guess_before_banners(self):
+        smb = {"proto": "tcp", "port": 445, "service": "SMB", "state": "open", "banner": "",
+               "smb_os": "Windows 10 22H2", "smb_os_build": "10.0.19045", "smb_name": "DESKTOP-LAB"}
+        web = {"proto": "tcp", "port": 80, "service": "HTTP", "state": "open",
+               "banner": "HTTP/1.1 200 OK\r\nServer: Microsoft-IIS/8.5\r\n\r\n"}
+        out, data = self.run_main([smb, web])
+        self.assertIn("OS guess: Windows 10 22H2 (build 10.0.19045)", out)
+        self.assertEqual(data["os_guess"]["os_version_note"], "from SMB")
+        rec = [r for r in data["results"] if r["port"] == 445][0]
+        self.assertEqual(rec["smb_name"], "DESKTOP-LAB")

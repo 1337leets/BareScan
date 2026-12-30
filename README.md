@@ -15,6 +15,7 @@ Minimal, low-noise network service fingerprinting tool using conservative banner
 - Filtered TCP ports are retried once at the end with fewer connections and a longer timeout, which recovers ports that only lost a packet on a busy link
 - Optional `--deep` mode that tries every probe on ports that stay unidentified
 - SMB dialect and whether signing is required (445, and 139 through a NetBIOS session)
+- Windows version, build, host name and domain from the NTLM challenge an SMB server sends before any login, which is also used for the OS guess
 - Microsoft SQL Server version, release year and encryption setting from the TDS pre-login reply
 - LDAP and LDAPS root DSE read without a bind, which shows Active Directory, the domain and the host name
 - Oracle TNS listener version when the listener reports it
@@ -194,6 +195,7 @@ Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for S
 - TCP state is derived from the `connect()` errno, not from a single open/closed flag.
 - Telnet servers start with IAC option negotiation. BareScan reads that first burst without answering it, removes the IAC commands to find any text banner, and otherwise guesses the server from the set of options it offered. For example the Windows telnet service asks for AUTHENTICATION and NEW-ENVIRON, which Unix telnetd usually does not.
 - SMB: one SMB2 NEGOTIATE offering dialects 2.0.2 to 3.1.1. On 139 a NetBIOS session request comes first. Servers that only speak SMB1 tend to drop that request or answer it with an error, so in that case one SMB1 NEGOTIATE follows on a second connection. No session setup follows either of them, so nothing is authenticated.
+- SMB and Windows: after the negotiate, the same connection carries one SESSION_SETUP with only the first NTLM message. Windows answers it with a challenge that holds its version number and its host and domain names, and BareScan closes the connection right there, so no second NTLM message and no credentials are ever sent. Well known build numbers are shown with their release name, for example 19045 as Windows 10 22H2, and an unknown build only with its number. Servers that report build 0, as Samba does, are not given a Windows version.
 - MSSQL: one TDS PRELOGIN packet. The reply carries the server version and encryption setting before any login.
 - LDAP: an anonymous search of the root DSE followed by an unbind. No bind request is sent. On 636 the same search runs inside TLS.
 - Oracle: a TNS CONNECT that asks only for the listener version. Newer listeners refuse it but still include an encoded version number, which BareScan decodes.
