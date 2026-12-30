@@ -1424,7 +1424,7 @@ def _ber(tag: int, value: bytes) -> bytes:
 
 
 _LDAP_ROOTDSE_ATTRS = ("defaultNamingContext", "dnsHostName", "vendorName", "vendorVersion",
-                       "domainControllerFunctionality", "supportedLDAPVersion")
+                       "domainControllerFunctionality", "supportedLDAPVersion", "namingContexts", "objectClass")
 # UnbindRequest, message 2: ends the session politely after the read
 _LDAP_UNBIND = b"\x30\x05\x02\x01\x02\x42\x00"
 
@@ -1514,7 +1514,8 @@ def _parse_ldap_rootdse(data: bytes) -> ProbeResult:
         return ProbeResult(service="LDAP", text="LDAP (rootDSE not readable)", raw=data,
                            fp={"fp_service": "LDAP", "fp_product": "LDAP", "fp_version": ""})
     first = lambda k: (attrs.get(k) or [""])[0]
-    domain = _dn_to_domain(first("defaultNamingContext"))
+    # Active Directory names its domain in defaultNamingContext, other servers list their suffix in namingContexts.
+    domain = _dn_to_domain(first("defaultNamingContext") or first("namingContexts"))
     if "domainControllerFunctionality" in attrs:
         product, version = "Active Directory", ""
         text = "LDAP Active Directory"
@@ -1525,6 +1526,9 @@ def _parse_ldap_rootdse(data: bytes) -> ProbeResult:
     elif first("vendorName"):
         product, version = first("vendorName"), first("vendorVersion")
         text = f"LDAP {product}" + (f" {version}" if version else "")
+    elif any(c.lower() == "openldaprootdse" for c in attrs.get("objectClass", [])):
+        product, version = "OpenLDAP", ""
+        text = "LDAP OpenLDAP" + (f" domain={domain}" if domain else "")
     else:
         product, version = "LDAP", ""
         text = f"LDAP domain={domain}" if domain else "LDAP"
