@@ -5,7 +5,7 @@ import threading
 import unittest
 
 import barescan
-from tests.helpers import FakeServer, mongo_reply, mongo_server
+from tests.helpers import FakeServer, _drain, mongo_reply, mongo_server
 from tests.test_pipeline import run
 
 DOC = [("gitVersion", "abc123"), ("maxBsonObjectSize", 16777216), ("buildEnvironment", {"distarch": "x86_64"}),
@@ -69,6 +69,30 @@ class MongoDb(unittest.TestCase):
         with FakeServer(mongo_server(DOC)) as srv:
             r = barescan.tcp_probe("127.0.0.1", srv.port, 0.5, None, deep=True)
         self.assertEqual(r.service, "MongoDB")
+
+
+
+class FollowUp(unittest.TestCase):
+    """Found against a real MongoDB 7.0.14: on an unusual port the HTTP probe named it, and no version came."""
+
+    def test_buildinfo_follows_the_http_message(self):
+        msg = (b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 85\r\n\r\n"
+               b"It looks like you are trying to access MongoDB over HTTP on the native driver port.\r\n")
+
+        def mongo(sock, srv):
+            req = sock.recv(4096)
+            if req.startswith(b"GET"):
+                sock.sendall(msg)
+                return
+            if len(req) >= 16 and struct.unpack("<i", req[12:16])[0] == 2013:
+                sock.sendall(mongo_reply(DOC, struct.unpack("<i", req[4:8])[0]))
+            _drain(sock)
+
+        with FakeServer(mongo) as srv:
+            r = barescan.tcp_probe("127.0.0.1", srv.port, 0.5, None, deep=True)
+        self.assertEqual(r.service, "MongoDB")
+        self.assertEqual(r.fp["fp_version"], "7.0.5")
+        self.assertEqual(r.text, "MongoDB 7.0.5")
 
 
 if __name__ == "__main__":

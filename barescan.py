@@ -2122,8 +2122,9 @@ def _handle_redis(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
 
 
 # When another probe's reply already names a service, as when Redis answers an HTTP request
-# with -ERR, this probe then asks the question that gives the version.
-_FOLLOW_UP_PROBES = {"Redis": "redis-info"}
+# with -ERR or MongoDB with its plain text note, this probe then asks the question that gives
+# the version.
+_FOLLOW_UP_PROBES = {"Redis": "redis-info", "MongoDB": "mongodb-buildinfo"}
 
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
