@@ -17,7 +17,8 @@ def rec(proto, ip, port, state):
 
 
 class Run:
-    def __init__(self, up=None, scan_host=None, proxy_suspected=False):
+    def __init__(self, up=None, scan_host=None, proxy_suspected=False, discover=None):
+        self.discover = discover
         self.up = up if up is not None else {}
         self.scan_host = scan_host
         self.proxy_suspected = proxy_suspected
@@ -30,9 +31,14 @@ class Run:
             self.proxy_calls.append(ip)
             return {"ports": list(ports), "results": [], "suspected": self.proxy_suspected}
 
-        def discover(ips, timeout, trust_open=True):
+        def discover(ips, timeout, trust_open=True, found=None):
             self.discovery_calls.append((len(ips), trust_open))
-            return {ip: r for ip, r in self.up.items() if ip in ips}
+            if self.discover is not None:
+                return self.discover(ips, timeout, trust_open, found)
+            hit = {ip: r for ip, r in self.up.items() if ip in ips}
+            if found is not None:
+                found.update(hit)
+            return hit
 
         def tcp(ip, port, *a, **k):
             self.scanned.append(ip)
@@ -93,6 +99,28 @@ class CidrCli(unittest.TestCase):
         self.assertEqual(out.count("[!] Two random high ports"), 1)
         self.assertEqual(r.discovery_calls, [(6, False)])
         self.assertTrue(data["syn_proxy"]["suspected"])
+
+    def test_udp_only_range_still_checks_for_a_proxy(self):
+        r = Run(up={}, proxy_suspected=True)
+        r("10.9.0.0/29", "--udp-only")
+        self.assertEqual(len(r.proxy_calls), 1)
+        self.assertEqual(r.discovery_calls, [(6, False)])
+
+    def test_proxy_warning_not_repeated_per_host(self):
+        r = Run(up={"10.9.0.1": "icmp", "10.9.0.2": "icmp", "10.9.0.3": "icmp"}, proxy_suspected=True)
+        out, _ = r("10.9.0.0/29")
+        self.assertEqual(out.count("probably answers every TCP connection itself"), 2)
+        self.assertLess(out.rindex("probably answers every TCP connection itself"), out.index("Hosts: 6 addresses"))
+
+    def test_ctrl_c_during_discovery_reports_found_hosts(self):
+        def discover(ips, timeout, trust_open, found):
+            found["10.9.0.3"] = "icmp"
+            raise KeyboardInterrupt
+
+        out, data = Run(discover=discover)("10.9.0.0/29")
+        self.assertIn("Interrupted by user", out)
+        self.assertIn("Hosts: 6 addresses, 1 up, 0 scanned", out)
+        self.assertEqual(data["discovery"]["up"], {"10.9.0.3": "icmp"})
 
     def test_ctrl_c_between_hosts(self):
         calls = []

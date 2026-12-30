@@ -66,3 +66,30 @@ class Discovery(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DiscoveryInterrupt(unittest.TestCase):
+
+    def test_ctrl_c_stops_quickly_and_keeps_found_hosts(self):
+        calls = {"n": 0}
+        lock = threading.Lock()
+
+        def icmp(ip, t):
+            with lock:
+                calls["n"] += 1
+                n = calls["n"]
+            if n == 1:
+                return True
+            if n == 80:
+                raise KeyboardInterrupt
+            time.sleep(0.3)
+            return False
+
+        ips = [f"10.1.0.{i}" for i in range(1, 255)]
+        found = {}
+        start = time.monotonic()
+        with patched(icmp, lambda ip, port, t: (time.sleep(0.3), "none")[1]):
+            with self.assertRaises(KeyboardInterrupt):
+                barescan.discover_hosts(ips, 0.3, found=found)
+        self.assertLess(time.monotonic() - start, 2.5)
+        self.assertEqual(len(found), 1)

@@ -151,7 +151,7 @@ def scan_port_lists(ports_spec: str, udp_spec: Optional[str], scan_tcp: bool,
     return tcp, udp
 
 MAX_CIDR_ADDRESSES = 4096
-_CIDR_LIKE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}/\S+$")
+_CIDR_LIKE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}/(?:\d+|\d{1,3}(?:\.\d{1,3}){3})$")
 
 
 def parse_cidr(target: str) -> Optional[List[str]]:
@@ -3386,13 +3386,19 @@ def _discovery_connect(ip: str, port: int, timeout: float) -> str:
     return "reset" if err == errno.ECONNREFUSED else "none"
 
 
-def discover_hosts(ips: List[str], timeout: float, trust_open: bool = True) -> Dict[str, str]:
-    up: Dict[str, str] = {}
+def discover_hosts(ips: List[str], timeout: float, trust_open: bool = True,
+                   found: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """
+    Hosts are written into found as they turn up, so that after Ctrl-C the caller still
+    knows them. The jobs that have not started yet are dropped at that point.
+    """
+    up: Dict[str, str] = found if found is not None else {}
     lock = threading.Lock()
+    stop = threading.Event()
 
     def job(ip: str, port: Optional[int]) -> None:
         with lock:
-            if ip in up:
+            if ip in up or stop.is_set():
                 return
         if port is None:
             reason = "icmp" if icmp_echo(ip, timeout) else ""
@@ -3404,9 +3410,18 @@ def discover_hosts(ips: List[str], timeout: float, trust_open: bool = True) -> D
                 up.setdefault(ip, reason)
 
     jobs = [(ip, None) for ip in ips] + [(ip, port) for port in DISCOVERY_PORTS for ip in ips]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=DISCOVERY_WORKERS) as ex:
-        for fut in [ex.submit(job, ip, port) for ip, port in jobs]:
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=DISCOVERY_WORKERS)
+    futs = [ex.submit(job, ip, port) for ip, port in jobs]
+    try:
+        for fut in futs:
             fut.result()
+    except KeyboardInterrupt:
+        stop.set()
+        for fut in futs:
+            fut.cancel()
+        ex.shutdown(wait=False)
+        raise
+    ex.shutdown(wait=True)
     return {ip: up[ip] for ip in ips if ip in up}
 
 
@@ -3972,7 +3987,7 @@ def render_record(rec: Dict[str, Any], args: argparse.Namespace, clean_host: str
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Ordered TCP/UDP scanner with fingerprint and banner options.")
-    p.add_argument("target", help="domain or IP")
+    p.add_argument("target", help="domain, IP, URL, or an IPv4 range such as 192.168.1.0/24")
     p.add_argument("-p", "--ports", default="", help="comma list or range e.g. '22,80' or '1-1024' (default: common set)")
     p.add_argument("--udp", action="store_true", help="scan both TCP and UDP (TCP+UDP)")
     p.add_argument("--udp-only", action="store_true", help="scan only UDP (no TCP)")
@@ -4325,7 +4340,8 @@ def scan_host(args: argparse.Namespace, ip: str, clean_host: str, display_target
     if intercept_flagged > 0:
         print(f"[!] ISP intercept suspected: {intercept_flagged} port(s) redirected off-target.")
     # The warnings from before the scan can scroll away in a long scan, so they are repeated here.
-    if proxy_res is not None and proxy_res["suspected"]:
+    # In a range scan the range repeats this once at the end instead of after every host.
+    if proxy_res is not None and proxy_res["suspected"] and prechecks is None:
         print("[!] The local network probably answers every TCP connection itself (SYN proxy), "
               "so open TCP ports may be fake")
     udp53 = results_map.get(("udp", 53))
@@ -4421,7 +4437,8 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
     scanned = 0
     try:
         if not args.no_proxy_check:
-            if scan_tcp:
+            # Discovery makes TCP connects even in a UDP-only scan, so it needs the proxy check too.
+            if scan_tcp or not args.no_discovery:
                 prechecks["syn_proxy"] = proxy_check(ips[0], pick_proxy_ports(tcp_ports), args.timeout)
                 if prechecks["syn_proxy"]["suspected"]:
                     print(PROXY_WARNING)
@@ -4434,7 +4451,8 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
         else:
             # On a network that answers every connection itself, an accepted connection proves nothing.
             proxy = prechecks["syn_proxy"]
-            up = discover_hosts(ips, args.timeout, trust_open=not (proxy and proxy["suspected"]))
+            discover_hosts(ips, args.timeout, trust_open=not (proxy and proxy["suspected"]), found=up)
+            up = {ip: up[ip] for ip in ips if ip in up}
             targets = list(up)
             print(f"Hosts up: {len(up)}")
             if not up:
@@ -4452,6 +4470,10 @@ def scan_range(args: argparse.Namespace, ips: List[str], scan_tcp: bool, scan_ud
                 break
     except KeyboardInterrupt:
         print("\n[!] Interrupted by user.")
+    up = {ip: up[ip] for ip in ips if ip in up}
+    if prechecks["syn_proxy"] and prechecks["syn_proxy"]["suspected"]:
+        print("\n[!] The local network probably answers every TCP connection itself (SYN proxy), "
+              "so open TCP ports may be fake")
     if args.no_discovery:
         print(f"\nHosts: {len(ips)} addresses, {scanned} scanned")
     else:
