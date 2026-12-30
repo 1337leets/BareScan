@@ -1778,9 +1778,11 @@ def _parse_rtsp(raw: bytes) -> ProbeResult:
             server = value.strip()
             break
     product, version = server, ""
-    m = re.match(r"^([^/\s]+)[/ ](?:.*?\s)??v?(\d[\w.\-]*)", server)
+    # "Dahua Rtsp Server/3.0" keeps its spaces before the slash, "GStreamer RTSP server 1.22.0" has no slash.
+    m = re.match(r"^([^/(]+?)/v?(\d[\w.\-]*)", server) or \
+        re.match(r"^([^/\s]+)[/ ](?:.*?\s)??v?(\d[\w.\-]*)", server)
     if m:
-        product, version = m.group(1), m.group(2)
+        product, version = m.group(1).strip(), m.group(2)
     text = " ".join(x for x in ("RTSP", product, version) if x)
     return ProbeResult(service="RTSP", text=text, raw=raw,
                        fp={"fp_service": "RTSP", "fp_product": product, "fp_version": version})
@@ -1843,6 +1845,10 @@ def _amqp_strings(table: bytes) -> Dict[str, str]:
 def _parse_amqp(raw: bytes) -> ProbeResult:
     empty = {"fp_service": "AMQP", "fp_product": "", "fp_version": ""}
     if raw.startswith(b"AMQP") and len(raw) >= 8:
+        # An AMQP 1.0 broker answers with its own header, protocol 0 (plain) or 3 (SASL).
+        if raw[4] in (0, 2, 3) and raw[5:8] == b"\x01\x00\x00":
+            return ProbeResult(service="AMQP", text="AMQP 1.0 (0-9-1 refused)", raw=raw,
+                               fp={"fp_service": "AMQP 1.0", "fp_product": "", "fp_version": ""})
         return ProbeResult(service="AMQP", text="AMQP (version refused)", raw=raw, fp=empty)
     if len(raw) < 11 or raw[0] != 1 or raw[7:11] != b"\x00\x0a\x00\x0a":
         return ProbeResult(text=_preview(raw), raw=raw)
@@ -1941,12 +1947,51 @@ def _parse_mongodb(raw: bytes) -> ProbeResult:
                        fp={"fp_service": "MongoDB", "fp_product": "MongoDB", "fp_version": version})
 
 
+def _peer_closed(sock: socket.socket) -> bool:
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+    except OSError:
+        return True
+
+
+def _mongo_legacy_request() -> bytes:
+    """OP_QUERY with buildinfo on admin.$cmd, the only form servers before 3.6 understand."""
+    body = (struct.pack("<i", 0) + b"admin.$cmd\x00" + struct.pack("<ii", 0, -1)
+            + _bson_doc([("buildinfo", 1)]))
+    return struct.pack("<iiii", 16 + len(body), _MONGO_REQUEST_ID, 0, 2004) + body
+
+
+def _parse_mongodb_legacy(raw: bytes) -> ProbeResult:
+    if len(raw) < 41:
+        return ProbeResult(text=_preview(raw), raw=raw)
+    _, _, response_to, opcode = struct.unpack("<iiii", raw[:16])
+    if response_to != _MONGO_REQUEST_ID or opcode != 1:
+        return ProbeResult(text=_preview(raw), raw=raw)
+    version = _bson_top_strings(raw[36:]).get("version", "")
+    text = f"MongoDB {version}" if version else "MongoDB"
+    return ProbeResult(service="MongoDB", text=text, raw=raw,
+                       fp={"fp_service": "MongoDB", "fp_product": "MongoDB", "fp_version": version})
+
+
 def _handle_mongodb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
     try:
         sock.sendall(_mongo_request())
     except OSError:
         return ProbeResult()
-    return _parse_mongodb(_recv_frame(sock, max(0.5, ctx.timeout), _mongo_len))
+    reply = _recv_frame(sock, max(0.5, ctx.timeout), _mongo_len)
+    res = _parse_mongodb(reply)
+    # MongoDB before 3.6 does not know OP_MSG and drops the connection. Only then is one more
+    # connection worth it, so a port that simply stays silent costs nothing extra.
+    if res.service or reply or ctx.dial is None or not _peer_closed(sock):
+        return res
+    try:
+        s2 = ctx.dial()
+        s2.sendall(_mongo_legacy_request())
+    except OSError:
+        return res
+    legacy = _parse_mongodb_legacy(_recv_frame(s2, max(0.5, ctx.timeout), _mongo_len))
+    return legacy if legacy.service else res
 
 
 # ------------------------
@@ -1956,6 +2001,25 @@ def _handle_mongodb(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
 def _docker_version_payload(ctx: ProbeCtx) -> bytes:
     return (f"GET /version HTTP/1.0\r\nHost: {ctx.host_header}\r\n"
             f"User-Agent: barescan/1.0\r\nConnection: close\r\n\r\n").encode()
+
+
+def _complete_json_body(sock: socket.socket, raw: bytes, wait: float) -> bytes:
+    """
+    Read the rest of a JSON body that the headers announced but that came in a later
+    segment. Other bodies are left as they are, so a large web page costs no extra wait.
+    """
+    head, sep, body = raw.partition(b"\r\n\r\n")
+    if not sep:
+        return raw
+    lower = head.lower()
+    m = re.search(rb"\r\ncontent-length:\s*(\d+)", lower)
+    if b"json" not in lower or not m:
+        return raw
+    missing = int(m.group(1)) - len(body)
+    if missing <= 0 or len(raw) + missing > MAX_BANNER_BYTES:
+        return raw
+    more = _recv_frame(sock, wait, lambda buf: missing)
+    return raw + more
 
 
 def _http_api(raw: bytes) -> Optional[Tuple[str, str, Dict[str, str]]]:
@@ -2110,6 +2174,7 @@ def _run_one(sock: socket.socket, probe: Probe, ctx: ProbeCtx, port: Optional[in
     raw = _exchange(sock, probe, ctx, _reply_wait(probe, port, ctx))
     service = probe.match(raw) if raw else ""
     if service == "HTTP":
+        raw = _complete_json_body(sock, raw, max(0.5, ctx.timeout))
         api = _http_api(raw)
         if api:
             return ProbeResult(service=api[0], probe=probe.name, text=api[1], raw=raw, fp=api[2])
