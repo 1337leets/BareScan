@@ -208,6 +208,7 @@ Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for S
 - Oracle: a TNS CONNECT that asks only for the listener version. Newer listeners refuse it but still include an encoded version number, which BareScan decodes.
 - DNS: a CHAOS class TXT query for `version.bind`. Many servers hide or refuse it, which is reported as version hidden.
 - NFS: the NULL procedure of NFS version 3. It has no effect on the server and only shows whether the RPC program answers.
+- Redis: one `INFO` command. The version and mode come from the `redis_version` and `redis_mode` lines, and a server that asks for a password or refuses remote clients is reported as such. When `--deep` first names Redis from the error it gives to another probe, the `INFO` question follows on one more connection.
 - Memcached: the `version` command over TCP. The UDP `stats` request is never sent, because its large reply is what makes Memcached useful for amplification attacks.
 - RTSP: one `OPTIONS` request, the simplest request in the protocol. The product and version come from the `Server` header, also when the product name has spaces, as in `Dahua Rtsp Server/3.0`.
 - AMQP: the AMQP 0-9-1 protocol header. The broker answers with a Connection.Start frame that lists its product and version. The connection is closed before any login. A broker that only speaks AMQP 1.0 answers with its own protocol header instead, as the AMQP 1.0 specification describes, and is shown as `AMQP 1.0 (0-9-1 refused)`.

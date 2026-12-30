@@ -2070,6 +2070,50 @@ def _http_api(raw: bytes) -> Optional[Tuple[str, str, Dict[str, str]]]:
     return None
 
 
+# ------------------------
+# Redis: INFO
+# ------------------------
+
+def _redis_bulk_len(buf: bytes) -> Optional[int]:
+    """A bulk reply announces its size in the first line, $<n>, error replies are one line."""
+    end = buf.find(b"\r\n")
+    if end < 0:
+        return None
+    if buf[:1] == b"$" and buf[1:end].isdigit():
+        return end + 2 + int(buf[1:end]) + 2
+    return end + 2
+
+
+def _parse_redis(raw: bytes) -> ProbeResult:
+    text = raw[:8192].decode("latin-1")
+    fp = {"fp_service": "Redis", "fp_product": "Redis", "fp_version": ""}
+    m = re.search(r"\bredis_version:([0-9][\w.\-]*)", text)
+    if m:
+        fp["fp_version"] = m.group(1)
+        mode = re.search(r"\bredis_mode:(\w+)", text)
+        summary = f"Redis {m.group(1)}" + (f" mode={mode.group(1)}" if mode else "")
+        return ProbeResult(service="Redis", text=summary, raw=raw, fp=fp)
+    if text.startswith("-NOAUTH"):
+        return ProbeResult(service="Redis", text="Redis (authentication required)", raw=raw, fp=fp)
+    if text.startswith("-DENIED"):
+        return ProbeResult(service="Redis", text="Redis (protected mode, remote clients refused)", raw=raw, fp=fp)
+    if text.startswith("-ERR"):
+        return ProbeResult(service="Redis", text="Redis", raw=raw, fp=fp)
+    return ProbeResult(text=_preview(raw), raw=raw)
+
+
+def _handle_redis(sock: socket.socket, ctx: ProbeCtx) -> ProbeResult:
+    try:
+        sock.sendall(b"INFO\r\n")
+    except OSError:
+        return ProbeResult()
+    return _parse_redis(_recv_frame(sock, max(0.5, ctx.timeout), _redis_bulk_len))
+
+
+# When --deep names a service through another probe's reply, this probe asks the question that
+# gives the version, as when Redis answers an SMTP EHLO with -ERR.
+_FOLLOW_UP_PROBES = {"Redis": "redis-info"}
+
 PROBES: List[Probe] = [
     Probe("null", None, (), match_banner),
     Probe("http-get", _http_get_payload, (80, 8000, 8080, 8888, 443, 8443, 9200), match_banner),
@@ -2077,7 +2121,7 @@ PROBES: List[Probe] = [
     Probe("ftp-crlf", b"\r\n", (21,), match_banner),
     Probe("pop3-quit", b"QUIT\r\n", (110, 995), match_banner),
     Probe("imap-capability", b"A001 CAPABILITY\r\n", (143, 993), match_banner),
-    Probe("redis-info", b"INFO\r\n", (6379,), match_banner),
+    Probe("redis-info", None, (6379,), match_banner, handler=_handle_redis),
     Probe("vnc-version", b"RFB 003.003\n", (5900,), match_banner, rare=True),
     Probe("sip-options", _sip_options_payload, (5060,), match_banner, rare=True),
     Probe("postgres-ssl", None, (5432,), _match_postgres, rare=True, handler=_handle_postgres),
@@ -2294,6 +2338,17 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
         return s
 
     ctx = dataclasses.replace(ctx, dial=new_conn, port=port)
+
+    def follow_up(r: ProbeResult, pctx: ProbeCtx) -> ProbeResult:
+        follow = _FOLLOW_UP_PROBES.get(r.service)
+        if not follow or follow in tried or r.fp:
+            return r
+        tried.add(follow)
+        try:
+            r2 = _run_one(new_conn(), _PROBES_BY_NAME[follow], pctx)
+        except (OSError, ValueError):
+            return r
+        return r2 if r2.service == r.service and r2.fp else r
     try:
         sock = first_sock
         skip_tls = False
@@ -2321,6 +2376,8 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
         # 3. priority probe on the same connection
         tried.add(prio.name)
         r = _run_one(sock, prio, ctx, port)
+        if r.service:
+            r = follow_up(r, ctx)
         if r.raw:
             if res.raw:
                 # banner plus the probe's reply, e.g. SMTP greeting then EHLO capabilities
@@ -2377,6 +2434,7 @@ def _run_probes(port: int, ctx: ProbeCtx, first_sock: socket.socket,
                 except (OSError, ValueError):
                     continue
                 if r.service:
+                    r = follow_up(r, dctx)
                     res.service, res.probe, res.text, res.raw = r.service, r.probe, r.text, r.raw
                     res.tls, res.fp, res.extra = r.tls or res.tls, r.fp, r.extra
                     return res

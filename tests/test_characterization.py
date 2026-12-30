@@ -67,7 +67,7 @@ class StandardPorts(unittest.TestCase):
         self.check(3389, rdp(failure=2), "SSL_NOT_ALLOWED_BY_SERVER")
 
     def test_redis_standard_port(self):
-        self.check(6379, reply_after(b"INFO", b"$20\r\n# Server\r\nredis_version:7.2.4\r\n"), "redis_version")
+        self.check(6379, reply_after(b"INFO", b"$20\r\n# Server\r\nredis_version:7.2.4\r\n"), "Redis 7.2.4")
 
     def test_vnc_standard_port(self):
         self.check(5900, banner(b"RFB 003.008\n"), "RFB 003.008")
