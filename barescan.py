@@ -3059,6 +3059,13 @@ OPENSSH_DEBIAN_HINTS: List[Tuple[str, str]] = [
 # ------------------------
 # OS guess (improved)
 # ------------------------
+# Red Hat family names as banners spell them, the more specific first.
+_RHEL_NAMES = ((r"rocky\s*linux", "Rocky Linux"), (r"almalinux", "AlmaLinux"),
+               (r"red\s*hat\s+enterprise\s+linux", "Red Hat Enterprise Linux"), (r"oracle\s+linux", "Oracle Linux"),
+               (r"centos\s+stream", "CentOS Stream"), (r"\bfedora\b", "Fedora"), (r"\bcentos\b", "CentOS"),
+               (r"red\s*hat", "Red Hat Enterprise Linux"), (r"\brhel\b", "Red Hat Enterprise Linux"))
+
+
 def os_guess_from_banners(all_banners_texts: List[str]) -> Optional[Dict[str, str]]:
     joined = "\n".join([t for t in all_banners_texts if t])
     lower = joined.lower()
@@ -3108,21 +3115,24 @@ def os_guess_from_banners(all_banners_texts: List[str]) -> Optional[Dict[str, st
         mapped = IIS_TO_WINDOWS.get(v, f"Windows (IIS {v})")
         return {"os_family": "Windows", "os_distro": "Windows", "os_version": mapped}
 
-    # CentOS/RedHat
-    # Strategy: look inside parentheticals first (e.g. Apache's "(CentOS)" or "(CentOS Linux 7.4)"),
-    # then try tight inline match. [^\d]* was too greedy — it grabbed charset=iso-8859-1 numbers.
-    if "centos" in lower or "red hat" in lower or "redhat" in lower:
+    # Red Hat family: the distribution name comes from banners such as Apache's "(Rocky Linux)",
+    # and the major release from the el8 or el9 suffix that package versions carry.
+    name = next((n for key, n in _RHEL_NAMES if re.search(key, lower)), "")
+    m_el = re.search(r"\.el(\d{1,2})(?:_(\d+))?\b", lower)
+    m_fc = re.search(r"\.fc(\d{2})\b", lower)
+    if name or m_el:
         version = ""
-        # 1) Parenthetical: "(CentOS release 7.4)" / "(CentOS Linux 7)" / "(Red Hat ...)"
-        m = re.search(r"\((?:centos|red\s*hat)[^)]{0,40}?(\d{1,2}(?:\.\d+)?)[^)]*\)", joined, flags=re.I)
+        m = re.search(r"\((?:centos|red\s*hat|rocky|almalinux|oracle)[^)]{0,40}?(\d{1,2}(?:\.\d+)?)[^)]*\)", joined, flags=re.I)
+        if not m:
+            m = re.search(r"(?:centos|red\s*hat)\s+(?:linux\s+|enterprise\s+linux\s+|release\s+)?(\d{1,2}(?:\.\d+)?)\b",
+                          joined, flags=re.I)
         if m:
             version = m.group(1)
-        if not version:
-            # 2) Tight inline: "CentOS 7" / "CentOS release 7.4" / "Red Hat 8"
-            m2 = re.search(r"(?:centos|red\s*hat)\s+(?:linux\s+|enterprise\s+linux\s+|release\s+)?(\d{1,2}(?:\.\d+)?)\b", joined, flags=re.I)
-            if m2:
-                version = m2.group(1)
-        return {"os_family": "Linux", "os_distro": "RHEL/CentOS", "os_version": version}
+        elif name == "Fedora" and m_fc:
+            version = m_fc.group(1)
+        elif m_el:
+            version = m_el.group(1) + (f".{m_el.group(2)}" if m_el.group(2) else "")
+        return {"os_family": "Linux", "os_distro": name or "RHEL family", "os_version": version}
 
     # Alpine
     if "alpine" in lower:

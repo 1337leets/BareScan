@@ -197,7 +197,8 @@ With `--banner` the JSON output has two more fields per TCP port. `probe` names 
 Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for SMTP, INFO for Redis).
 
 - MySQL/MariaDB: parses the binary handshake to extract proto marker and packaging tokens (`5.5.5-...-MariaDB`, `8.0.XX-YY`).
-- Debian/Ubuntu packaging tokens (`debNN`, `Ubuntu X.Y`) are extracted conservatively for OS guessing. Note that `Debian-N` in an OpenSSH banner is a *package revision*, not an OS release.
+- Debian/Ubuntu packaging tokens (`debNN`, `Ubuntu X.Y`) are extracted conservatively for OS guessing.
+- Red Hat family: Rocky Linux, AlmaLinux, Red Hat Enterprise Linux, Oracle Linux, CentOS Stream, CentOS and Fedora are named from banners such as Apache's default `Server: Apache/2.4.57 (Rocky Linux)`. The major release comes from the `el8` or `el9` suffix of package versions, and such a suffix alone is shown as `RHEL family`. This was checked against banner examples, not against real servers. Note that `Debian-N` in an OpenSSH banner is a *package revision*, not an OS release.
 - Banner collection uses latin-1 decoding to preserve byte values 1:1 (UTF-8 with `errors=ignore` silently corrupts binary handshakes).
 - TCP state is derived from the `connect()` errno, not from a single open/closed flag.
 - Telnet servers start with IAC option negotiation. BareScan reads that first burst without answering it, removes the IAC commands to find any text banner, and otherwise guesses the server from the set of options it offered. For example the Windows telnet service asks for AUTHENTICATION and NEW-ENVIRON, which Unix telnetd usually does not.
