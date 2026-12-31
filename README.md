@@ -1,60 +1,44 @@
 # BareScan
 
-Minimal, low-noise network service fingerprinting tool using conservative banner grabbing and lightweight protocol probes.
+A TCP and UDP port scanner with service and version detection that needs no root. It uses plain `connect()` calls and gentle protocol probes, so it runs on an Android phone in Termux or Kali NetHunter rootless. It also watches the network around the target, so that a carrier proxy, a captive portal or a block in the middle of a scan does not pass for the target's real state.
 
 > **Warning / Responsible use:** Run BareScan **only** against systems you own or are explicitly authorized to test. Unauthorized scanning can be illegal and cause service disruption. See **Security & Responsible Use** below.
 
 ## Features
 
-- Conservative banner grabbing (HTTP GET, SMTP EHLO, FTP newline, SSH banner capture, MySQL handshake parsing, Redis INFO, etc.)
 - Service detection from the response rather than the port number, so SSH on 2222 or HTTP on 8081 is still recognised
-- TLS is tried on unknown ports that stay silent, and the certificate subject, issuer, expiry and self-signed status are reported
+- Conservative banner grabbing and protocol probes for HTTP, SMTP, FTP, SSH, POP3, IMAP, MySQL and MariaDB, PostgreSQL (with its SSL support), Redis (also Valkey and Dragonfly), Memcached, MongoDB, AMQP, VNC, RTSP, Telnet, SMB, MSSQL, LDAP and LDAPS, Oracle TNS, DNS, NFS, Elasticsearch and OpenSearch, the Docker API and Erlang epmd
+- TLS on known TLS ports and on unknown ports that stay silent, with certificate subject, issuer, expiry and self-signed status
+- Windows version, build, host name and domain from the NTLM challenge an SMB or RDP server sends before any login
+- VNC security types, so a desktop that does not ask for a password stands out
 - RDP security negotiation (classic RDP, TLS, CredSSP or a negotiation failure) without sending any credentials
+- An operating system guess that takes the SMB or RDP build first, then banners (Debian, Ubuntu, the Red Hat family such as Rocky Linux, Windows through IIS), then the TTL of a ping reply
+- An evidence-based TCP state model that tells `open`, `OPEN/NO-DATA`, `closed` and `filtered` apart from the `connect()` result
+- UDP states `open`, `closed`, `filtered` and `open|filtered` from ICMP errors, read without root, with its own default UDP port list
+- IPv4 range scans up to a /20 with host discovery by ping and a few TCP connects
 - Adaptive concurrency that slows down when the network or the target starts dropping connection attempts
-- Tarpit and SYN proxy detection that stops probing uncommon ports once many ports look open and almost all of them stay silent
-- Filtered TCP ports are retried once at the end with fewer connections and a longer timeout, which recovers ports that only lost a packet on a busy link
+- Warnings when the local network answers every TCP connection itself (a SYN proxy, as on some mobile data connections) or catches every DNS query, and a note when the target or a login page on the way accepts every port
+- Tarpit detection that stops probing uncommon ports once many open ports stay silent, and a stop when the target goes silent in the middle of a scan
+- One slower retry at the end for filtered TCP ports and silent UDP ports, which recovers ports that only lost a packet on a busy link
 - Optional `--deep` mode that tries every probe on ports that stay unidentified
-- SMB dialect and whether signing is required (445, and 139 through a NetBIOS session)
-- Windows version, build, host name and domain from the NTLM challenge an SMB or RDP server sends before any login, which is also used for the OS guess
-- A rough operating system hint from the TTL of a ping reply, used only when nothing better is known
-- Microsoft SQL Server version, release year and encryption setting from the TDS pre-login reply
-- LDAP and LDAPS root DSE read without a bind, which shows Active Directory, the domain and the host name
-- Oracle TNS listener version when the listener reports it
-- DNS server software and version from a `version.bind` query over TCP
-- NFS detection through an RPC NULL call
-- Memcached version from the `version` command over TCP
-- RTSP servers and the product named in their `Server` header
-- AMQP brokers such as RabbitMQ with product and version from the first frame the broker sends
-- MongoDB version from a `buildInfo` command, which works without logging in
-- Elasticsearch and OpenSearch version and cluster name from the JSON reply to `GET /`
-- Docker Engine API version, API level and platform from `GET /version` on port 2375
-- Erlang nodes and their ports from the epmd port mapper on 4369, as RabbitMQ, CouchDB and Elixir applications run it
-- The default port list includes 554, 2375, 5672, 9200, 11211 and 27017, because an exposed database, broker or Docker API is worth finding even in a quick scan
-- Service fingerprinting with canonical product/version extraction
-- Preservation of packaging/revision tokens (e.g. `Debian-5+deb11u5`) in displayed versions
-- **Evidence-based TCP state model** — distinguishes `open`, `closed`, and `filtered` using the actual `connect()` errno, instead of lumping every non-open port into one bucket
-- **`OPEN/NO-DATA` detection** — separates ports that completed a TCP handshake *and sent application data* from ports that only completed the handshake but stayed silent
-- **Network-environment awareness** — flags upstream SYN-proxies / tarpits and ISP transparent-proxy interception, so you can tell a target's real posture apart from your own network's interference
-- Telnet identification from the IAC option negotiation, which can tell Microsoft Telnet, MUD servers and some BBS software (Synchronet, Mystic, WWIV) apart even when no login banner is sent
-- SMTP fingerprints for Microsoft ESMTP and Sendmail
-- Lightweight UDP probes (DNS, NTP, SNMP, TFTP) for low-noise discovery
-- JSON output with optional base64 raw banner inclusion
-- Single-file, stdlib-first implementation — no non-stdlib dependencies
+- A default list of 43 TCP ports that includes 554, 2375, 5672, 9200, 11211 and 27017, because an exposed database, broker or Docker API is worth finding even in a quick scan
+- JSON output with optional base64 raw banners
+- A single Python file that uses only the standard library
 
 ## Quickstart
 
 ```bash
-# clone
+# in Termux, Python and Git first
+pkg install python git
+
 git clone https://github.com/1337leets/BareScan.git
 cd BareScan
-
-# run (python 3.8+ recommended)
 python3 barescan.py example.com -p 22,80,3306 --fingerprint --banner --json results.json
 ```
 
 ## Requirements
 
-Python 3.8+ (uses `ssl`, `socket`, `concurrent.futures`, `select`, `errno`, etc.). No non-stdlib dependencies required for baseline usage.
+Python 3.8 or newer and nothing outside the standard library. No root is needed. BareScan is used on Android in Termux and in Kali NetHunter rootless, where both share the phone's network. On Linux and Android the ping and the reading of UDP ICMP errors use unprivileged sockets. The code has simpler fallbacks for systems without these features, such as macOS or Windows, but it has not been tested there. The tests need the `openssl` command for their TLS cases and skip those cases without it.
 
 ## TCP state model
 
@@ -64,8 +48,8 @@ BareScan reports four TCP outcomes. The distinction matters because a port that 
 |-------|---------------|---------|
 | open (responsive) | `[OPEN]` | Handshake completed and the service sent data (banner / protocol response) |
 | open (silent) | `[OPEN/NO-DATA]` | Handshake completed but no bytes arrived within the timeout. Either a service that waits for the client to speak first (TLS ports, Redis, ...), or an upstream proxy/tarpit accepting the SYN on the target's behalf |
-| closed | `[CLOSED]` | The target sent a TCP RST (`ECONNREFUSED`) — nothing is listening |
-| filtered | `[FILTERED]` | No response at all within the timeout (`EAGAIN`/`ETIMEDOUT`/ICMP unreach) — a firewall is dropping the packet |
+| closed | `[CLOSED]` | The target sent a TCP RST (`ECONNREFUSED`), so nothing is listening |
+| filtered | `[FILTERED]` | No response at all within the timeout (`EAGAIN`, `ETIMEDOUT` or an ICMP unreachable), so a firewall is most likely dropping the packet |
 
 UDP has no reset packet of its own. A host with nothing listening on a UDP port answers with an ICMP port unreachable message instead, and the kernel hands that error to the scanning socket without any special privileges. On Linux and Android BareScan turns on `IP_RECVERR` for this, which also keeps a reply that comes back from another address, for example from a host with several addresses. Elsewhere it uses a connected socket.
 
@@ -80,12 +64,12 @@ A datagram that cannot even leave the scanning device, for example without a net
 
 ## Reading the network around the target
 
-A scan result is only as trustworthy as the path it traveled. BareScan surfaces two common sources of distortion:
+A scan result is only as trustworthy as the path it traveled. Before the scan BareScan checks whether the local network answers TCP connections or DNS queries itself, and during the scan it watches for tarpits and for a target that stops answering. The sections below on SYN proxy and tarpit detection and on a target that stops answering describe these checks. Two more hints come from the results themselves.
 
-- **Upstream SYN-proxy / tarpit.** If many more ports come back `OPEN/NO-DATA` than `OPEN`, something between you and the target is completing handshakes it shouldn't. This is common on mobile carrier CGN, some hosting edges, and CDN front-ends. The summary prints a hint when this pattern dominates. (Tip: the *cause* is usually visible in the responsive ports — if they all fingerprint as one CDN such as Cloudflare, the no-data ports are CDN edge artifacts rather than real services.)
-- **ISP transparent proxy.** If an HTTP response redirects to a host unrelated to the target (for example an ISP "safe internet" / family-filter page), BareScan flags `isp_intercept_suspected` on that port and notes the redirect host. That response came from your ISP, not the target.
+- **Many silent open ports.** If many more ports come back `OPEN/NO-DATA` than `OPEN`, something between you and the target may be completing handshakes on its behalf. The summary prints a hint when this pattern dominates. The responsive ports often show the cause, for example when they all belong to one CDN such as Cloudflare, the silent ports are edge artifacts rather than real services.
+- **ISP transparent proxy.** If an HTTP response redirects to a host unrelated to the target, for example an ISP's family filter page, BareScan flags `isp_intercept_suspected` on that port and notes the redirect host. That response came from the ISP, not the target.
 
-Because of this, scanning the same target from two different vantage points and diffing the JSON is a reliable way to separate target-side behavior from network-side interference.
+Scanning the same target from two different networks and comparing the JSON output is a good way to separate the target's own behavior from the network's interference.
 
 ## Usage & options (highlights)
 
@@ -97,39 +81,40 @@ usage: barescan.py target|CIDR [-p PORTS] [--udp] [--udp-only] [--udp-ports PORT
 
 Key flags:
 
-- `-p`, `--ports` — comma list or ranges, e.g. `22,80,1-1024`. Default: common ports set in `COMMON_PORTS`.
-- `--udp`, `--udp-only` — include UDP scanning (UDP is optional by default).
-- `--udp-ports` — UDP ports to scan, with the same syntax as `-p`. Without `-p` or `--udp-ports`, UDP scans its own common set (`UDP_PORTS`, 16 ports such as DNS, NTP, SNMP, IKE, SSDP and mDNS) instead of the TCP list, because most TCP services have nothing listening on the same UDP port. An explicit `-p` still applies to both protocols. Giving `--udp-ports` without `--udp` or `--udp-only` turns UDP on next to TCP. A port in an http or https URL such as `https://host:8443` only replaces the TCP list, while a bare `host:port` target, or any target port in a `--udp-only` scan, works like `-p`. An explicit `-p` wins over a port in the target. The JSON output lists the ports of each protocol under `tcp_ports` and `udp_ports`, and `ports` holds both together as before.
-- `-t`, `--timeout` — per-port timeout in seconds (accepts `,` or `.` decimal).
-- `-T`, `--threads` — worker threads (default 200). With adaptive concurrency this is the upper limit.
-- `--no-adaptive` — keep `--threads` connection attempts in flight all the time, as older versions did.
-- `--fingerprint` — attempt fingerprint extraction (adds `fp_*` fields to JSON).
-- `--banner` — include banner text in JSON output. Required for the responsive / no-data distinction.
-- `--raw` — include raw banner bytes as base64 (only with `--banner`).
-- `--deep` — try every probe on ports that stay unidentified. Uses one extra connection per probe and turns probing on by itself. Ports that send nothing at all get this only for the first 8 of them, and wait about half a second for each answer.
-- `--probe-all` — keep probing every open port even when a tarpit or SYN proxy is suspected, and lift the `--deep` limit and short wait for silent ports.
-- `--no-retry-filtered` — do not retry filtered TCP ports once more at the end.
-- `--keep-going` — keep scanning when the target stops answering in the middle of a scan.
-- `--no-ping` — send no ICMP at all. There is then no TTL hint, and a range scan finds hosts by TCP only.
-- `--no-discovery` — with a range target, scan every address instead of only the hosts that answered discovery.
-- `--no-proxy-check` — skip the checks for a local network that answers TCP connections or DNS queries itself.
-- `--open` — print only open ports to console.
-- `--json` — save full output to specified JSON file.
-- `--dns-domain` — override domain used for UDP/53 queries. A name that is not a valid domain name is refused before the scan starts.
+- `-p`, `--ports`: comma list or ranges, e.g. `22,80,1-1024`. Without it the 43 ports in `COMMON_PORTS` are scanned.
+- `--udp`, `--udp-only`: scan UDP next to TCP, or UDP alone.
+- `--udp-ports`: UDP ports to scan, with the same syntax as `-p`. Without `-p` or `--udp-ports`, UDP scans its own common set (`UDP_PORTS`, 16 ports such as DNS, NTP, SNMP, IKE, SSDP and mDNS) instead of the TCP list, because most TCP services have nothing listening on the same UDP port. An explicit `-p` still applies to both protocols. Giving `--udp-ports` without `--udp` or `--udp-only` turns UDP on next to TCP. A port in an http or https URL such as `https://host:8443` only replaces the TCP list, while a bare `host:port` target, or any target port in a `--udp-only` scan, works like `-p`. An explicit `-p` wins over a port in the target. The JSON output lists the ports of each protocol under `tcp_ports` and `udp_ports`, and `ports` holds both together as before.
+- `-t`, `--timeout`: per-port timeout in seconds (accepts `,` or `.` decimal).
+- `-T`, `--threads`: worker threads (default 200). With adaptive concurrency this is the upper limit.
+- `--no-adaptive`: keep `--threads` connection attempts in flight all the time, as older versions did.
+- `--fingerprint`: attempt fingerprint extraction (adds `fp_*` fields to JSON).
+- `--banner`: include banner text in JSON output. Required for the responsive / no-data distinction.
+- `--raw`: include raw banner bytes as base64 (only with `--banner`).
+- `--deep`: try every probe on ports that stay unidentified. Uses one extra connection per probe and turns probing on by itself. Ports that send nothing at all get this only for the first 8 of them, and wait about half a second for each answer.
+- `--probe-all`: keep probing every open port even when a tarpit or SYN proxy is suspected, and lift the `--deep` limit and short wait for silent ports.
+- `--no-retry-filtered`: do not retry filtered TCP ports once more at the end.
+- `--keep-going`: keep scanning when the target stops answering in the middle of a scan.
+- `--no-ping`: send no ICMP at all. There is then no TTL hint, and a range scan finds hosts by TCP only.
+- `--no-discovery`: with a range target, scan every address instead of only the hosts that answered discovery.
+- `--no-proxy-check`: skip the checks for a local network that answers TCP connections or DNS queries itself.
+- `--open`: print only open ports to console.
+- `--json`: save full output to specified JSON file.
+- `--dns-domain`: override domain used for UDP/53 queries. A name that is not a valid domain name is refused before the scan starts.
 
 ## Example console output
 
-```
-[OPEN           ] TCP    22 (SSH / 2.0)  / OpenSSH 8.9p1
-[OPEN           ] TCP    80 (HTTP / 1.1)  / Apache 2.4.52 (Ubuntu)
-[OPEN/NO-DATA   ] TCP   993 (IMAPS)
-[CLOSED         ] TCP    23 (TELNET)
-[FILTERED       ] TCP  3389 (RDP)
+These lines come from scans of real test servers that ran on the scanning phone itself, with `--fingerprint`.
 
---- Scan summary ---
-TCP open: 3, closed: 1, filtered: 1
-TCP responsive: 2, no-data: 1
 ```
+[OPEN           ] TCP  6379 (Redis)  / Redis 8.0.6 mode=standalone
+[OPEN           ] TCP 11211 (Memcached)  / Memcached 1.6.45
+[OPEN           ] TCP 27017 (MongoDB)  / MongoDB 7.0.14
+[OPEN           ] TCP  5900 (VNC)  / VNC 3.8 security=None (no password)
+[OPEN           ] TCP  5672 (AMQP)  / AMQP RabbitMQ 4.4.1
+[OPEN           ] TCP  4369 (EPMD)  / epmd rabbit=25672
+```
+
+A scan starts with the target and the scan settings, lists the ports in order and ends with a summary of the counts, the concurrency and the duration. The summary also repeats any warning about the network that was printed before the scan.
 
 Results are printed in port order, so one slow port holds back the lines after it even when those ports have already finished. While that happens a status line such as `... 31/74 done, waiting for TCP 22` is shown at the bottom, and the retry block shows `... retry 5/28 done`. The line is written to stderr only when it is a terminal and is erased before the next result, so redirected output and the JSON file never contain it.
 
@@ -197,8 +182,8 @@ With `--banner` the JSON output has two more fields per TCP port. `probe` names 
 Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for SMTP, INFO for Redis).
 
 - MySQL/MariaDB: parses the binary handshake to extract proto marker and packaging tokens (`5.5.5-...-MariaDB`, `8.0.XX-YY`).
-- Debian/Ubuntu packaging tokens (`debNN`, `Ubuntu X.Y`) are extracted conservatively for OS guessing.
-- Red Hat family: Rocky Linux, AlmaLinux, Red Hat Enterprise Linux, Oracle Linux, CentOS Stream, CentOS and Fedora are named from banners such as Apache's default `Server: Apache/2.4.57 (Rocky Linux)`. The major release comes from the `el8` or `el9` suffix of package versions, and such a suffix alone is shown as `RHEL family`. This was checked against banner examples, not against real servers. Note that `Debian-N` in an OpenSSH banner is a *package revision*, not an OS release.
+- Debian/Ubuntu packaging tokens (`debNN`, `Ubuntu X.Y`) are extracted conservatively for OS guessing. Note that `Debian-N` in an OpenSSH banner is a *package revision*, not an OS release.
+- Red Hat family: Rocky Linux, AlmaLinux, Red Hat Enterprise Linux, Oracle Linux, CentOS Stream, CentOS and Fedora are named from banners such as Apache's default `Server: Apache/2.4.57 (Rocky Linux)`. The major release comes from the `el8` or `el9` suffix of package versions, and such a suffix alone is shown as `RHEL family`. This was checked against banner examples, not against real servers.
 - Banner collection uses latin-1 decoding to preserve byte values 1:1 (UTF-8 with `errors=ignore` silently corrupts binary handshakes).
 - TCP state is derived from the `connect()` errno, not from a single open/closed flag.
 - Telnet servers start with IAC option negotiation. BareScan reads that first burst without answering it, removes the IAC commands to find any text banner, and otherwise guesses the server from the set of options it offered. For example the Windows telnet service asks for AUTHENTICATION and NEW-ENVIRON, which Unix telnetd usually does not.
@@ -221,7 +206,7 @@ Protocol-specific probes are intentionally gentle (e.g. GET for HTTP, EHLO for S
 - Elasticsearch and OpenSearch: the normal `GET /` request. A server that asks for a password answers with an error instead of its version and is shown as plain HTTP. When the `Content-Type` header says JSON and the announced body arrives in a later packet, the rest is read within the timeout, also inside TLS, while other bodies are not waited for. A chunked body is not put back together.
 - Docker: one `GET /version` request on 2375. Port 2376 uses TLS with client certificates, so BareScan does not try to identify Docker there.
 
-These probes are all read only and follow the protocol specifications. They have been tested against simulated servers built from those specifications, not against every real implementation, so an unusual server may answer in a way that is not recognised yet.
+These probes are all read only and follow the protocol specifications. Every probe has tests against simulated servers built from those specifications. Several were also checked against real servers, namely Redis 8.0.6, Memcached 1.6.45, MongoDB 7.0.14, PostgreSQL, OpenLDAP 2.6, RabbitMQ 4.4.1 with its epmd, TigerVNC, a Windows 10 computer over SMB and RDP, IIS 10.0, a home router's web interface, and the FTP, web, mail and MySQL services of a hosting server, where the results matched nmap. Several of those checks found mistakes that the simulated servers had not shown, which were then fixed. MSSQL, Oracle, NFS, Docker, Elasticsearch and RTSP have only been tested against simulated servers, so an unusual server may answer in a way that is not recognised yet.
 
 ## Testing
 
@@ -233,10 +218,19 @@ python3 -m unittest discover -s tests -t . -v
 
 TLS tests create a throwaway self-signed certificate with the `openssl` command at run time and are skipped if `openssl` is not installed.
 
+## Limitations
+
+- Without root only full `connect()` scans are possible. There is no SYN scan and no TCP/IP stack fingerprinting as nmap does with `-O`, so the OS guess depends on what the services reveal and on the ping TTL.
+- Every open port gets a real connection, which the target can log.
+- Range scans take IPv4 ranges up to a /20. IPv6 ranges and lists of targets are not supported.
+- Hosts that drop every probe are not found by range discovery, and a host that only answers on other ports than 22, 80, 443 and 445 is only found by its ping.
+- A VPN or carrier network that terminates TCP itself, as some Android VPN apps do, makes results unreliable. BareScan warns about this, but cannot see the real target through it.
+- Some probes have only been tested against simulated servers, as listed above.
+
 ## Security & Responsible Use
 
 - Do not scan networks you do not own or lack explicit authorization for.
-- Use appropriate rate limits and timeouts; high concurrency can resemble hostile scanning.
+- Use appropriate rate limits and timeouts, because high concurrency can resemble hostile scanning.
 - If you discover a vulnerability, follow a responsible disclosure process (vendor/security contact, CERT, or coordinated disclosure).
 - Consider running scans from an isolated lab network (and notify affected parties if scanning production infrastructure).
 
